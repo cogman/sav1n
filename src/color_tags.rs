@@ -2,10 +2,10 @@
 //!
 //! The primaries, transfer and matrix describe the colorimetry of the source
 //! video, using ffprobe's names. The range comes from the processed Y4M
-//! stream instead, since it states the range the samples are in. Each encoder keeps only the tags it can signal (`signalled_by_*`),
-//! and that subset is applied to both the FFV1 scene references and the
-//! encoder commands, so the reference and the trials a metric compares report
-//! the same tags.
+//! stream instead, since it states the range the samples are in. Each encoder
+//! keeps only the tags it can signal (`signalled_by_*`), and that subset is
+//! applied to both the FFV1 scene references and the encoder commands, so the
+//! reference and the trials a metric compares report the same tags.
 
 use serde_json::Value;
 
@@ -116,15 +116,15 @@ const AOM_MATRICES: [(&str, &str); 13] = [
     ("ictcp", "ictcp"),
 ];
 
-/// vpxenc color spaces, keyed by the matrix ffprobe reports when decoding
-/// them back.
-const VP9_COLOR_SPACES: [(&str, &str); 6] = [
+/// vpxenc color spaces supported by profile 2 (10-bit 4:2:0), keyed by the
+/// matrix ffprobe reports when decoding them back. `sRGB` requires profile 1
+/// or 3, so `gbr` is omitted.
+const VP9_COLOR_SPACES: [(&str, &str); 5] = [
     ("bt470bg", "bt601"),
     ("bt709", "bt709"),
     ("smpte170m", "smpte170"),
     ("smpte240m", "smpte240"),
     ("bt2020nc", "bt2020"),
-    ("gbr", "sRGB"),
 ];
 
 impl ColorTags {
@@ -389,11 +389,49 @@ mod tests {
             tags("", "", "bt470bg", "").vpxenc_args(),
             ["--color-space=bt601"]
         );
-        for matrix in ["bt2020c", "ictcp"] {
+        for matrix in ["bt2020c", "gbr", "ictcp"] {
             let input = tags("", "", matrix, "");
             assert_eq!(input.signalled_by_vpxenc(), ColorTags::default());
             assert!(input.vpxenc_args().is_empty());
         }
+    }
+
+    #[test]
+    fn hdr_pq_and_hlg_tags_map_for_each_encoder() {
+        let pq = tags("bt2020", "smpte2084", "bt2020nc", "limited");
+        assert_eq!(pq.signalled_by_x265(), pq);
+        assert_eq!(pq.signalled_by_aomenc(), pq);
+        assert_eq!(pq.signalled_by_vpxenc(), tags("", "", "bt2020nc", ""));
+        assert_eq!(
+            pq.aomenc_args(),
+            [
+                "--color-primaries=bt2020",
+                "--transfer-characteristics=smpte2084",
+                "--matrix-coefficients=bt2020ncl",
+            ]
+        );
+        assert_eq!(pq.vpxenc_args(), ["--color-space=bt2020"]);
+
+        let hlg = tags("bt2020", "arib-std-b67", "bt2020nc", "limited");
+        assert_eq!(hlg.signalled_by_x265(), hlg);
+        assert_eq!(hlg.signalled_by_aomenc(), hlg);
+        assert_eq!(
+            hlg.x265_args(),
+            [
+                "--colorprim=bt2020",
+                "--transfer=arib-std-b67",
+                "--colormatrix=bt2020nc",
+                "--range=limited",
+            ]
+        );
+        assert_eq!(
+            hlg.aomenc_args(),
+            [
+                "--color-primaries=bt2020",
+                "--transfer-characteristics=hlg",
+                "--matrix-coefficients=bt2020ncl",
+            ]
+        );
     }
 
     #[test]

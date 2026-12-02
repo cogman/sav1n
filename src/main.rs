@@ -427,7 +427,7 @@ async fn probe_color_tags(input: &str) -> ColorTags {
             "stream=color_primaries,color_transfer,color_space",
         ])
         .args(["-print_format", "json"])
-        .arg(input);
+        .args(["-i", input]);
     #[cfg(test)]
     configure_test_pipeline_command(&mut ffprobe);
     let output = TrackedChild::spawn(ffprobe)
