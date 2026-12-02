@@ -62,7 +62,15 @@ impl VideoHeader {
     pub async fn read(reader: &mut (impl AsyncBufReadExt + Unpin)) -> io::Result<VideoHeader> {
         let mut header: Vec<u8> = Vec::with_capacity(128);
         reader.read_until(b'\x0A', &mut header).await?;
-        header.pop(); // Remove the final 0x0A
+        if header.is_empty() {
+            return Err(Error::new(
+                ErrorKind::UnexpectedEof,
+                "empty stream, no Y4M header",
+            ));
+        }
+        if header.pop() != Some(b'\x0A') {
+            return Err(Error::new(ErrorKind::UnexpectedEof, "truncated Y4M header"));
+        }
         let sections = header.split(|byte| *byte == b'\x20');
 
         let mut width: io::Result<u32> = Err(Error::new(ErrorKind::InvalidData, "Missing Width"));
@@ -76,13 +84,17 @@ impl VideoHeader {
         for section in sections {
             if first {
                 if section != b"YUV4MPEG2" {
-                    println!("{}", header.len());
                     return Err(Error::new(
                         ErrorKind::InvalidData,
-                        format!("Wrong magic word {}", std::str::from_utf8(section).unwrap()),
+                        format!("Wrong magic word {:?}", String::from_utf8_lossy(section)),
                     ));
                 }
                 first = false;
+                continue;
+            }
+            // Doubled or trailing separators are tolerated, as FFmpeg and
+            // libaom do.
+            if section.is_empty() {
                 continue;
             }
             let tail = std::str::from_utf8(&section[1..])
@@ -120,10 +132,7 @@ impl VideoHeader {
                 _ => {
                     return Err(Error::new(
                         ErrorKind::InvalidData,
-                        format!(
-                            "Unknown parameter '{}'",
-                            std::str::from_utf8(section).expect("Section should parse")
-                        ),
+                        format!("Unknown parameter {:?}", String::from_utf8_lossy(section)),
                     ))
                 }
             }
@@ -160,6 +169,51 @@ mod tests {
         assert_eq!("25:1", header.rate);
         assert_eq!("p", header.interlace.unwrap());
         assert_eq!(ColorSpaceType::C420p10, header.color_space_type.unwrap());
+    }
+
+    #[tokio::test]
+    async fn rejects_empty_stream() {
+        let err = VideoHeader::read(&mut Cursor::new(Vec::new()))
+            .await
+            .err()
+            .expect("empty stream should fail");
+        assert_eq!(err.kind(), std::io::ErrorKind::UnexpectedEof);
+        assert_eq!(err.to_string(), "empty stream, no Y4M header");
+    }
+
+    #[tokio::test]
+    async fn rejects_truncated_header() {
+        let err = VideoHeader::read(&mut Cursor::new(b"YUV4MPEG2 W2 H2".to_vec()))
+            .await
+            .err()
+            .expect("truncated header should fail");
+        assert_eq!(err.kind(), std::io::ErrorKind::UnexpectedEof);
+        assert_eq!(err.to_string(), "truncated Y4M header");
+    }
+
+    #[tokio::test]
+    async fn tolerates_extra_separators() {
+        for input in [
+            &b"YUV4MPEG2 W384 H288 F25:1 C420p10 \n"[..],
+            &b"YUV4MPEG2 W384  H288 F25:1 C420p10\n"[..],
+        ] {
+            let header = VideoHeader::read(&mut Cursor::new(input))
+                .await
+                .expect("extra separators should parse");
+            assert_eq!((header.width, header.height), (384, 288));
+            assert_eq!(header.as_bytes, input);
+        }
+    }
+
+    #[tokio::test]
+    async fn rejects_non_utf8_unknown_parameter() {
+        let input = b"YUV4MPEG2 W384 H288 F25:1 \x80value\n";
+        let err = VideoHeader::read(&mut Cursor::new(input))
+            .await
+            .err()
+            .expect("invalid parameter should fail");
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+        assert!(err.to_string().contains("Unknown parameter"));
     }
 
     #[tokio::test]

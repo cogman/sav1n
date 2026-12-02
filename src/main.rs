@@ -27,7 +27,7 @@ use crate::x265_encoder::X265Encoder;
 use glob::glob;
 use std::collections::VecDeque;
 use std::convert::TryInto;
-use std::io::SeekFrom;
+use std::io::{self, SeekFrom};
 use std::ops::{BitAnd, Not};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -35,12 +35,12 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use tokio::fs::File;
 use tokio::fs::{create_dir, remove_dir_all, remove_file};
-use tokio::io::{AsyncSeekExt, AsyncWriteExt, BufReader, ErrorKind};
+use tokio::io::{AsyncBufReadExt, AsyncSeekExt, AsyncWriteExt, BufReader, ErrorKind};
 use tokio::join;
 use tokio::process::Command;
 use tokio::sync::{mpsc, Mutex, Semaphore};
 use tokio::task;
-use tokio::task::JoinHandle;
+use tokio::task::{JoinError, JoinHandle, JoinSet};
 
 use mimalloc::MiMalloc;
 
@@ -75,11 +75,9 @@ async fn main() {
     };
     let active_encodes = Arc::new(Semaphore::new(encoders));
 
-    let mut tasks = vec![];
+    let mut tasks = JoinSet::new();
     let can_do_next = Arc::new(Semaphore::new(0));
-    for entry in targets {
-        let len = tasks.len();
-
+    for (len, entry) in targets.into_iter().enumerate() {
         let vpy = vpy.clone();
         let active_encodes = active_encodes.clone();
         let entry = entry.clone();
@@ -87,35 +85,120 @@ async fn main() {
         let e = encoder.clone();
         let metric = metric.clone();
 
-        tasks.push(tokio::spawn(async move {
-            compress_file(
-                cpu_used,
-                trial_cpu_used,
-                vpy,
-                metric,
-                active_encodes,
-                entry,
-                cdn,
-                len,
-                e,
-            )
-            .await
-        }));
-        can_do_next.acquire().await.unwrap().forget()
+        let current = tasks
+            .spawn(async move {
+                compress_file(
+                    cpu_used,
+                    trial_cpu_used,
+                    vpy,
+                    metric,
+                    active_encodes,
+                    entry,
+                    cdn,
+                    len,
+                    e,
+                )
+                .await
+            })
+            .id();
+        finish_file(wait_for_next_file(&can_do_next, &mut tasks, current).await).await;
     }
 
-    for task in tasks {
-        match task.await {
-            Ok(()) => {}
-            Err(_) if shutdown::is_shutting_down() => {
-                std::future::pending::<()>().await;
-            }
-            Err(error) => std::panic::resume_unwind(error.into_panic()),
-        }
+    // Collect files as they finish, so any failure stops the rest right away.
+    while let Some(result) = tasks.join_next().await {
+        finish_file(result).await;
     }
     if shutdown::is_shutting_down() {
         std::future::pending::<()>().await;
     }
+}
+
+/// Wait until the `current` file's VapourSynth output has been read, so the
+/// next file may start, or until its task ends early, e.g. because the script
+/// failed. Files that finish meanwhile are collected, and the first failure
+/// among them is returned.
+async fn wait_for_next_file(
+    can_do_next: &Semaphore,
+    tasks: &mut JoinSet<()>,
+    current: task::Id,
+) -> Result<(), JoinError> {
+    loop {
+        tokio::select! {
+            // A file that releases the permit and then finishes must not
+            // leave the permit behind for the next file to skip its wait.
+            biased;
+            permit = can_do_next.acquire() => {
+                permit.unwrap().forget();
+                return Ok(());
+            }
+            Some(result) = tasks.join_next_with_id() => {
+                let (id, ()) = result?;
+                if id == current {
+                    return Ok(());
+                }
+            }
+        }
+    }
+}
+
+/// A failed file stops every encoder, removes temporary folders and exits
+/// nonzero. The panic hook has already printed the cause.
+async fn finish_file(result: Result<(), JoinError>) {
+    if result.is_err() {
+        shutdown::fail(1).await;
+    }
+}
+
+/// Buffer Y4M frames until the stream ends, returning how many were read.
+async fn read_frames(
+    buffer: &FrameBuffer,
+    reader: &mut (impl AsyncBufReadExt + Unpin),
+) -> (u64, io::Result<()>) {
+    let mut frames = 0;
+    loop {
+        match buffer.read_in_frame(reader).await {
+            Ok(Processing) => frames += 1,
+            Ok(_) => return (frames, Ok(())),
+            Err(error) => return (frames, Err(error)),
+        }
+    }
+}
+
+/// Check that vspipe delivered the script's complete output. vspipe prints
+/// the script's own error (e.g. a Python traceback) to the inherited stderr.
+///
+/// If the stream ended early, vspipe's exit status shows whether the script
+/// failed. If sav1n rejected the output instead (e.g. an unsupported
+/// colorspace), vspipe may still be running, and any failure status would only
+/// come from sav1n closing the pipe, so vspipe is killed and the read error is
+/// reported.
+async fn finish_vspipe(
+    vspipe: &mut TrackedChild,
+    input: &str,
+    frames: u64,
+    read: io::Result<()>,
+) -> Result<(), String> {
+    let rejected = read
+        .as_ref()
+        .is_err_and(|error| error.kind() != ErrorKind::UnexpectedEof);
+    if rejected {
+        // Fails only if vspipe has already exited.
+        let _ = vspipe.start_kill();
+    }
+    let status = vspipe
+        .wait()
+        .await
+        .map_err(|e| format!("wait for vspipe: {e}"))?;
+    if !rejected && !status.success() {
+        return Err(format!(
+            "VapourSynth script failed for {input}: vspipe exited with {status} after {frames} frames (see its error above); refusing to encode incomplete output"
+        ));
+    }
+    read.map_err(|e| format!("invalid Y4M from vspipe for {input} after {frames} frames: {e}"))?;
+    if frames == 0 {
+        return Err(format!("VapourSynth script produced no frames for {input}"));
+    }
+    Ok(())
 }
 
 async fn compress_file(
@@ -145,7 +228,16 @@ async fn compress_file(
     let mut vs_pipe_reader = BufReader::with_capacity(1024, vspipe_output);
 
     let analyzed_aom_frames = Arc::new(Semaphore::new(0));
-    let header = VideoHeader::read(&mut vs_pipe_reader).await.unwrap();
+    let header = match VideoHeader::read(&mut vs_pipe_reader).await {
+        Ok(header) => header,
+        Err(error) => {
+            drop(vs_pipe_reader);
+            let error = finish_vspipe(&mut vspipe, &i, 0, Err(error))
+                .await
+                .unwrap_err();
+            panic!("{error}");
+        }
+    };
 
     let buffer = Arc::new(FrameBuffer::new(129, header.clone()));
 
@@ -182,12 +274,11 @@ async fn compress_file(
         tmp_folder.clone(),
     );
 
-    let mut status = buffer.read_in_frame(&mut vs_pipe_reader).await.unwrap();
-    while status == Processing {
-        status = buffer.read_in_frame(&mut vs_pipe_reader).await.unwrap();
-    }
+    let (frames, read) = read_frames(&buffer, &mut vs_pipe_reader).await;
     drop(vs_pipe_reader);
-    vspipe.wait().await.unwrap();
+    if let Err(error) = finish_vspipe(&mut vspipe, &i, frames, read).await {
+        panic!("{error}");
+    }
     can_do_next.add_permits(1);
     let scenes = processing.await.unwrap();
     aom_first_pass_scene.await.unwrap();
@@ -604,7 +695,7 @@ async fn compress_scene(
             evaluate_trial(
                 scene_number,
                 initial_min,
-                6,
+                trial_cpu_used,
                 1,
                 tmp_folder.clone(),
                 encoder.clone(),
@@ -614,7 +705,7 @@ async fn compress_scene(
             evaluate_trial(
                 scene_number,
                 initial_max,
-                6,
+                trial_cpu_used,
                 1,
                 tmp_folder.clone(),
                 encoder.clone(),
@@ -769,33 +860,28 @@ async fn cleanup(scene_number: u32, tmp_folder: String) {
     let scene_str = format!("{}/{:06}", tmp_folder, scene_number);
     let remove_video = remove_file(format!("{}.mkv", scene_str));
     let remove_scene = remove_file(format!("{}.log", scene_str));
-    let remove_metric = remove_dir_all(format!("{}.metric", scene_str));
-    let (video, scene, metric) = join!(remove_video, remove_scene, remove_metric);
+    let (video, scene) = join!(remove_video, remove_scene);
     video.unwrap();
-    for (result, name) in [(scene, "log"), (metric, "metric")] {
-        if let Err(e) = result {
-            if e.kind() != ErrorKind::NotFound {
-                panic!("Failed to remove {}.{}: {}", scene_str, name, e);
-            }
+    if let Err(e) = scene {
+        if e.kind() != ErrorKind::NotFound {
+            panic!("Failed to remove {}.log: {}", scene_str, e);
         }
     }
 }
 
-/// Probe the scene reference once; trials share it and the `.metric` directory.
+/// Probe the scene reference once; every trial of the scene shares it.
 async fn prepare_reference(
     scene_number: u32,
     tmp_folder: &str,
     metric: &MetricConfig,
 ) -> PreparedReference {
     let scene_str = format!("{}/{:06}", tmp_folder, scene_number);
-    let work_dir = PathBuf::from(format!("{}.metric", scene_str));
     match metric
-        .prepare_reference(&format!("{}.mkv", scene_str), &work_dir)
+        .prepare_reference(&format!("{}.mkv", scene_str))
         .await
     {
         Ok(reference) => reference,
         Err(error) => {
-            let _ = remove_dir_all(&work_dir).await;
             panic!(
                 "{} reference preparation failed for scene {}: {}",
                 metric.kind.name(),
@@ -833,7 +919,6 @@ async fn evaluate_trial(
             log_file: format!("{}.log", scene_str).as_str(),
             output: trial_path.to_str().unwrap(),
             input: "-",
-            ..Default::default()
         });
         let mut decoder = TrackedChild::spawn(ffv1_decoder_command(&scene_path))
             .map_err(|error| format!("failed to start trial reference decoder: {error}"))?;
@@ -1060,16 +1145,16 @@ fn cli() -> ClapCommand {
             Arg::new("encoders")
                 .short('e')
                 .long("encoders")
-                .help("Number of encoders")
+                .help("Number of encoder processes (minimum 2; each scene uses 2)")
                 .default_value("12")
-                .value_parser(value_parser!(usize)),
+                .value_parser(encoder_count),
         )
         .arg(
             Arg::new("metric")
                 .long("metric")
                 .help("Quality metric used for per-scene CQ search")
                 .default_value("vmaf")
-                .value_parser(["vmaf", "cvvdp", "butteraugli"]),
+                .value_parser(["vmaf", "cvvdp", "butteraugli", "ssimulacra2"]),
         )
         .arg(
             Arg::new("target")
@@ -1080,6 +1165,7 @@ fn cli() -> ClapCommand {
                 .default_value_if("metric", "vmaf", "95")
                 .required_if_eq("metric", "cvvdp")
                 .required_if_eq("metric", "butteraugli")
+                .required_if_eq("metric", "ssimulacra2")
                 .allow_negative_numbers(true)
                 .value_parser(finite_score),
         )
@@ -1090,6 +1176,7 @@ fn cli() -> ClapCommand {
                 .default_value_if("metric", "vmaf", "0.5")
                 .default_value_if("metric", "cvvdp", "0.05")
                 .default_value_if("metric", "butteraugli", "0.05")
+                .default_value_if("metric", "ssimulacra2", "0.5")
                 .value_parser(nonnegative_score),
         )
         .arg(
@@ -1099,11 +1186,12 @@ fn cli() -> ClapCommand {
                 .default_value("standard_fhd"),
         )
         .arg(
-            Arg::new("cvvdp_device")
-                .long("cvvdp-device")
-                .help("CVVDP compute device: cpu or a GPU index (e.g. 0)")
-                .default_value("cpu")
-                .value_parser(cvvdp_device),
+            Arg::new("metric_gpu")
+                .long("metric-gpu")
+                .alias("cvvdp-device")
+                .help("Vulkan GPU index for CVVDP, Butteraugli and SSIMULACRA2 (see FFVship --list-gpu)")
+                .default_value("0")
+                .value_parser(metric_gpu),
         )
         .arg(
             Arg::new("cpu_used")
@@ -1129,6 +1217,14 @@ fn cli() -> ClapCommand {
         )
 }
 
+fn encoder_count(value: &str) -> Result<usize, String> {
+    let count = value.parse::<usize>().map_err(|e| e.to_string())?;
+    if count < 2 {
+        return Err("must be at least 2 because each scene uses two encoder processes".into());
+    }
+    Ok(count)
+}
+
 fn finite_score(value: &str) -> Result<f64, String> {
     let score = value.parse::<f64>().map_err(|e| e.to_string())?;
     if !score.is_finite() {
@@ -1145,12 +1241,11 @@ fn nonnegative_score(value: &str) -> Result<f64, String> {
     Ok(score)
 }
 
-fn cvvdp_device(value: &str) -> Result<String, String> {
-    if value == "cpu" || value.parse::<u32>().is_ok() {
-        Ok(value.to_string())
-    } else {
-        Err("device must be cpu or a nonnegative GPU index".into())
-    }
+fn metric_gpu(value: &str) -> Result<u32, String> {
+    value.parse::<u32>().map_err(|_| {
+        "must be a nonnegative Vulkan device index (see FFVship --list-gpu; Mesa's llvmpipe device runs on the CPU)"
+            .into()
+    })
 }
 
 fn metric_options(options: &ArgMatches) -> MetricConfig {
@@ -1158,6 +1253,7 @@ fn metric_options(options: &ArgMatches) -> MetricConfig {
         "vmaf" => MetricKind::Vmaf,
         "cvvdp" => MetricKind::Cvvdp,
         "butteraugli" => MetricKind::Butteraugli,
+        "ssimulacra2" => MetricKind::Ssimulacra2,
         _ => unreachable!("validated by clap"),
     };
     MetricConfig {
@@ -1165,7 +1261,7 @@ fn metric_options(options: &ArgMatches) -> MetricConfig {
         target: *options.get_one::<f64>("target").unwrap(),
         tolerance: *options.get_one::<f64>("tolerance").unwrap(),
         display: options.get_one::<String>("cvvdp_display").unwrap().clone(),
-        device: options.get_one::<String>("cvvdp_device").unwrap().clone(),
+        gpu: *options.get_one::<u32>("metric_gpu").unwrap(),
     }
 }
 
@@ -1200,9 +1296,10 @@ struct FrameStats {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Duration;
 
     #[tokio::test]
-    #[ignore = "requires real aomenc, vpxenc, ffprobe, FFmpeg with zscale and butteraugli_main"]
+    #[ignore = "requires real aomenc, vpxenc, ffprobe, FFmpeg and FFVship with a Vulkan GPU"]
     async fn real_butteraugli_scene_alignment() {
         // Use production scene writing, first-pass decoding, trial encoding and
         // scoring. Lossless encoding makes any frame mismatch unambiguous.
@@ -1265,7 +1362,7 @@ mod tests {
             target: 1.0,
             tolerance: 0.1,
             display: "standard_fhd".into(),
-            device: "cpu".into(),
+            gpu: 0,
         });
         let reference = Arc::new(prepare_reference(0, &dir, &metric).await);
         for encoder in [
@@ -1361,11 +1458,6 @@ case " $* " in
     probe=${trial%/*}; cq=${probe##*.probe-}
     printf 'VMAF score: %s\n' "$((100 - cq))" >&2
     ;;
-  *' -f image2pipe '*) /bin/cat "$MOCK_SCENARIO/frame.png" ;;
-  *' -fps_mode passthrough '*)
-    [ ! -f "$MOCK_SCENARIO/fail-comparison" ] || exit 11
-    : > "$last"
-    ;;
   *' -f matroska '*) /bin/cat > "$last" ;;
   *)
     printf 'mock y4m\n'
@@ -1386,37 +1478,24 @@ if [ "$1" = first ]; then printf 'pass log' > "$6"; else printf 'cq=%s' "$2" > "
             );
             executable(
                 &root.0,
-                "cvvdp",
+                "FFVship",
                 r##"#!/bin/sh
-printf 'cvvdp %s\n' "$*" >> "$MOCK_SCENARIO/calls"
+printf 'FFVship %s\n' "$*" >> "$MOCK_SCENARIO/calls"
 while [ "$#" -gt 0 ]; do
-  if [ "$1" = --result ]; then shift; result=$1; fi
-  shift
+  case "$1" in
+    --metric) metric=$2; shift 2 ;;
+    --json) json=$2; shift 2 ;;
+    *) shift ;;
+  esac
 done
-printf 'test,reference,CVVDP\ntest,ref,8.25\n' > "$result"
+case "$metric" in
+  CVVDP) printf '[[8.25]]' > "$json" ;;
+  Butteraugli) printf '[[0.5, 0.75, 1.25]]' > "$json" ;;
+  SSIMULACRA2) printf '[[81.5]]' > "$json" ;;
+  *) exit 2 ;;
+esac
 "##,
             );
-            executable(
-                &root.0,
-                "butteraugli_main",
-                r##"#!/bin/sh
-printf 'butteraugli %s\n' "$*" >> "$MOCK_SCENARIO/calls"
-printf '1.25\n3-norm: 0.5\n'
-"##,
-            );
-
-            // A minimal RGB16 PNG stream; the mock scorer only reads the files.
-            let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
-            png.extend_from_slice(&13u32.to_be_bytes());
-            png.extend_from_slice(b"IHDR");
-            png.extend_from_slice(&64u32.to_be_bytes());
-            png.extend_from_slice(&48u32.to_be_bytes());
-            png.extend_from_slice(&[16, 2, 0, 0, 0]);
-            png.extend_from_slice(&[0; 4]);
-            png.extend_from_slice(&0u32.to_be_bytes());
-            png.extend_from_slice(b"IEND");
-            png.extend_from_slice(&[0; 4]);
-            std::fs::write(root.0.join("frame.png"), png).unwrap();
 
             let environment = (root.0.clone(), root.0.to_str().unwrap().to_string());
             TEST_PIPELINE_ENV
@@ -1427,32 +1506,11 @@ printf '1.25\n3-norm: 0.5\n'
                 .await;
         }
 
-        // Sentinel PNGs let the mock scorer inspect each frame's identity and
-        // argument order. read_png validates their framing/IHDR; they are not
-        // intended to be decoded by a real PNG implementation.
-        fn sentinel_png(label: &str) -> Vec<u8> {
-            let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
-            png.extend_from_slice(&13u32.to_be_bytes());
-            png.extend_from_slice(b"IHDR");
-            png.extend_from_slice(&2u32.to_be_bytes());
-            png.extend_from_slice(&2u32.to_be_bytes());
-            png.extend_from_slice(&[16, 2, 0, 0, 0]);
-            png.extend_from_slice(&[0; 4]);
-            png.extend_from_slice(&(label.len() as u32).to_be_bytes());
-            png.extend_from_slice(b"tEXt");
-            png.extend_from_slice(label.as_bytes());
-            png.extend_from_slice(&[0; 4]);
-            png.extend_from_slice(&0u32.to_be_bytes());
-            png.extend_from_slice(b"IEND");
-            png.extend_from_slice(&[0; 4]);
-            png
-        }
-
         #[tokio::test]
-        async fn butteraugli_receives_processed_scene_and_encoded_frames_in_order() {
+        async fn vship_receives_processed_scene_and_encoded_trial() {
             let root = TestDir(
                 std::env::temp_dir()
-                    .join(format!("sav1n butter frame routing {}", std::process::id())),
+                    .join(format!("sav1n vship frame routing {}", std::process::id())),
             );
             std::fs::create_dir(&root.0).unwrap();
             let dir = root.0.to_str().unwrap().to_string();
@@ -1473,15 +1531,6 @@ printf '1.25\n3-norm: 0.5\n'
             std::fs::write(root.0.join("original.y4m"), y4m([b"123456"; 3])).unwrap();
             std::fs::write(root.0.join("processed.y4m"), &processed).unwrap();
             std::fs::write(root.0.join("encoded.y4m"), &encoded).unwrap();
-            for role in ["reference", "trial"] {
-                for frame in 0..3 {
-                    std::fs::write(
-                        root.0.join(format!("{role}-{frame}.png")),
-                        sentinel_png(&format!("{role}-{frame}")),
-                    )
-                    .unwrap();
-                }
-            }
 
             executable(
                 &root.0,
@@ -1493,31 +1542,19 @@ case "$last" in
   "$MOCK_SCENARIO/000007.probe-30/trial.ivf") /bin/cmp -s "$last" "$MOCK_SCENARIO/encoded.y4m" || exit 12 ;;
   *) printf 'unexpected probe input: %s\n' "$last" >&2; exit 13 ;;
 esac
-printf '%s\n' '{"streams":[{"width":2,"height":2,"nb_read_frames":"3","nb_read_packets":"3","avg_frame_rate":"24/1","pix_fmt":"yuv420p","color_primaries":"bt709","color_transfer":"bt709","color_space":"bt709","color_range":"tv"}]}'
+printf '%s\n' '{"streams":[{"width":2,"height":2,"nb_read_frames":"3","nb_read_packets":"3","avg_frame_rate":"24/1","color_primaries":"bt709","color_transfer":"bt709","color_space":"bt709","color_range":"tv"}]}'
 "##,
             );
             executable(
                 &root.0,
                 "ffmpeg",
                 r##"#!/bin/sh
-prev= input= last= png=0
+prev= input= last=
 for arg do
   if [ "$prev" = -i ]; then input=$arg; fi
-  if [ "$arg" = image2pipe ]; then png=1; fi
   prev=$arg; last=$arg
 done
-if [ "$png" = 1 ]; then
-  case "$input" in
-    "$MOCK_SCENARIO/000007.mkv")
-      /bin/cmp -s "$input" "$MOCK_SCENARIO/processed.y4m" || exit 21
-      role=reference ;;
-    "$MOCK_SCENARIO/000007.probe-30/trial.ivf")
-      /bin/cmp -s "$input" "$MOCK_SCENARIO/encoded.y4m" || exit 22
-      role=trial ;;
-    *) printf 'unexpected PNG decoder input: %s\n' "$input" >&2; exit 23 ;;
-  esac
-  /bin/cat "$MOCK_SCENARIO/$role-0.png" "$MOCK_SCENARIO/$role-1.png" "$MOCK_SCENARIO/$role-2.png"
-elif [ "$input" = pipe:0 ]; then
+if [ "$input" = pipe:0 ]; then
   [ "$last" = "$MOCK_SCENARIO/000007.mkv" ] || exit 24
   /bin/cat > "$last"
 else
@@ -1539,20 +1576,22 @@ fi
             );
             executable(
                 &root.0,
-                "butteraugli_main",
+                "FFVship",
                 r##"#!/bin/sh
-[ "$#" = 4 ] && [ "$3" = --colorspace ] && [ "$4" = RGB_D65_SRG_Rel_SRG ] || exit 41
-count=0
-[ ! -f "$MOCK_SCENARIO/scored" ] || read -r count < "$MOCK_SCENARIO/scored"
-[ "$count" -lt 3 ] || exit 42
-index=$(printf '%06d' "$count")
-[ "${1##*/}" = "butteraugli-$index-reference.png" ] || exit 45
-[ "${2##*/}" = "butteraugli-$index-distorted.png" ] || exit 46
-/bin/cmp -s "$1" "$MOCK_SCENARIO/reference-$count.png" || { printf 'wrong reference frame %s\n' "$count" >&2; exit 43; }
-/bin/cmp -s "$2" "$MOCK_SCENARIO/trial-$count.png" || { printf 'wrong trial frame %s\n' "$count" >&2; exit 44; }
-count=$((count + 1))
-printf '%s\n' "$count" > "$MOCK_SCENARIO/scored"
-printf '%s\n' "$count"
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --source) source=$2; shift 2 ;;
+    --encoded) encoded=$2; shift 2 ;;
+    --metric) metric=$2; shift 2 ;;
+    --json) json=$2; shift 2 ;;
+    *) shift ;;
+  esac
+done
+[ "$metric" = Butteraugli ] || exit 41
+/bin/cmp -s "$source" "$MOCK_SCENARIO/processed.y4m" || { printf 'wrong reference\n' >&2; exit 43; }
+/bin/cmp -s "$encoded" "$MOCK_SCENARIO/encoded.y4m" || { printf 'wrong trial\n' >&2; exit 44; }
+printf '[[0, 0, 1], [0, 0, 2], [0, 0, 3]]' > "$json"
+: > "$MOCK_SCENARIO/scored"
 "##,
             );
 
@@ -1593,13 +1632,10 @@ printf '%s\n' "$count"
                         let score =
                             evaluate_trial(7, 30, 3, 2, dir.clone(), encoder, butter, reference)
                                 .await;
-                        // The mock returns 1, 2, 3, so the native mean is 2;
+                        // Per-frame distances 1, 2, 3 have native mean 2;
                         // Butteraugli search scores are negated.
                         assert_eq!(score, -2.0);
-                        assert_eq!(
-                            std::fs::read_to_string(root.0.join("scored")).unwrap(),
-                            "3\n"
-                        );
+                        assert!(root.0.join("scored").exists());
                         assert!(!root.0.join("000007.probe-30").exists());
                     }),
                 )
@@ -1651,7 +1687,7 @@ printf '%s\n' "$count"
                 target: 75.0,
                 tolerance: 0.0,
                 display: "standard_fhd".into(),
-                device: "cpu".into(),
+                gpu: 0,
             })
         }
 
@@ -1705,7 +1741,6 @@ printf '%s\n' "$count"
             for path in [
                 "000001.mkv",
                 "000001.log",
-                "000001.metric",
                 "000001.probe-12",
                 "000001.probe-26",
             ] {
@@ -1713,8 +1748,8 @@ printf '%s\n' "$count"
             }
             let log = std::fs::read_to_string(root.join("calls")).unwrap();
             assert!(log.contains("encoder first 20 0 1 /dev/null"));
-            assert!(log.contains("encoder second 12 6 1 "));
-            assert!(log.contains("encoder second 26 6 1 "));
+            assert!(log.contains("encoder second 12 4 1 "));
+            assert!(log.contains("encoder second 26 4 1 "));
             assert!(log.contains("encoder second 25 2 1 "));
             assert!(log
                 .lines()
@@ -1732,7 +1767,6 @@ printf '%s\n' "$count"
             std::fs::write(root.join("000002.mkv"), "reference").unwrap();
             let cvvdp = metric(MetricKind::Cvvdp);
             let reference = Arc::new(prepare_reference(2, &dir, &cvvdp).await);
-            assert!(root.join("000002.metric/cvvdp-reference.mkv").exists());
             let (a, b) = tokio::join!(
                 evaluate_trial(
                     2,
@@ -1759,7 +1793,6 @@ printf '%s\n' "$count"
             assert!(!root.join("000002.probe-21").exists());
             assert!(!root.join("000002.probe-22").exists());
             cleanup(2, dir.clone()).await;
-            assert!(!root.join("000002.metric").exists());
             assert!(!root.join("000002.mkv").exists());
 
             // Lower-is-better distances are negated when returned to CQ search.
@@ -1772,9 +1805,25 @@ printf '%s\n' "$count"
             assert!(!root.join("000003.probe-30").exists());
             cleanup(3, dir.clone()).await;
 
-            // Preparation failure removes its partially created shared workspace.
+            // SSIMULACRA2 is higher-is-better and reported in native units.
+            std::fs::write(root.join("000003.mkv"), "reference").unwrap();
+            let ssimu2 = metric(MetricKind::Ssimulacra2);
+            let reference = Arc::new(prepare_reference(3, &dir, &ssimu2).await);
+            let score =
+                evaluate_trial(3, 31, 3, 2, dir.clone(), encoder.clone(), ssimu2, reference).await;
+            assert_eq!(score, 81.5);
+            assert!(!root.join("000003.probe-31").exists());
+            cleanup(3, dir.clone()).await;
+            let log = std::fs::read_to_string(root.join("calls")).unwrap();
+            for metric in ["CVVDP", "Butteraugli", "SSIMULACRA2"] {
+                assert!(log.lines().any(|line| line.starts_with("FFVship ")
+                    && line.contains(&format!("--metric {metric} "))
+                    && line.contains("--gpu-id 0")));
+            }
+
+            // Reference preparation failures identify the metric and scene.
             std::fs::write(root.join("000004.mkv"), "reference").unwrap();
-            std::fs::write(root.join("fail-comparison"), "").unwrap();
+            std::fs::write(root.join("fail-probe"), "").unwrap();
             let child_dir = dir.clone();
             let error = tokio::spawn(inherit_test_command_env(async move {
                 prepare_reference(4, &child_dir, &metric(MetricKind::Cvvdp)).await
@@ -1786,8 +1835,7 @@ printf '%s\n' "$count"
                 message.contains("cvvdp reference preparation failed for scene 4"),
                 "{message}"
             );
-            assert!(!root.join("000004.metric").exists());
-            std::fs::remove_file(root.join("fail-comparison")).unwrap();
+            std::fs::remove_file(root.join("fail-probe")).unwrap();
 
             // Trial failures identify the scene and CQ and still remove workspaces.
             let vmaf = metric(MetricKind::Vmaf);
@@ -1864,6 +1912,171 @@ printf '%s\n' "$count"
         }
     }
 
+    /// Run a stand-in for vspipe and read it the way compress_file does.
+    #[cfg(unix)]
+    async fn read_fake_vspipe(script: &str) -> Result<u64, String> {
+        let mut command = Command::new("sh");
+        command.args(["-c", script]).stdout(Stdio::piped());
+        let mut vspipe = TrackedChild::spawn(command).unwrap();
+        let mut reader = BufReader::new(vspipe.stdout.take().unwrap());
+        let header = match VideoHeader::read(&mut reader).await {
+            Ok(header) => header,
+            Err(error) => {
+                drop(reader);
+                return Err(finish_vspipe(&mut vspipe, "in.mkv", 0, Err(error))
+                    .await
+                    .unwrap_err());
+            }
+        };
+        let buffer = FrameBuffer::new(8, header);
+        let (frames, read) = read_frames(&buffer, &mut reader).await;
+        drop(reader);
+        finish_vspipe(&mut vspipe, "in.mkv", frames, read)
+            .await
+            .map(|()| frames)
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn vspipe_failures_are_reported_instead_of_encoded() {
+        let header = r"printf 'YUV4MPEG2 W2 H2 F24:1 C420\n'";
+        let frame = r"printf 'FRAME\nABCDEF'";
+        assert_eq!(
+            read_fake_vspipe(&format!("{header}; {frame}; {frame}"))
+                .await
+                .unwrap(),
+            2
+        );
+        for (script, expected) in [
+            // The script fails before vspipe writes anything.
+            (
+                "echo 'Python exception: lsmas: failed' >&2; exit 1".to_string(),
+                "vspipe exited with exit status: 1 after 0 frames",
+            ),
+            // The script fails between frames: the stream ends cleanly, so
+            // only the exit status shows that the output is incomplete.
+            (
+                format!("{header}; {frame}; exit 3"),
+                "vspipe exited with exit status: 3 after 1 frames",
+            ),
+            // ...or in the middle of a frame.
+            (
+                format!("{header}; {frame}; printf 'FRAME\nAB'; exit 4"),
+                "vspipe exited with exit status: 4 after 1 frames",
+            ),
+            (
+                format!("{header}; printf 'FRAME\nAB'"),
+                "invalid Y4M from vspipe for in.mkv after 0 frames",
+            ),
+            ("exit 0".to_string(), "empty stream, no Y4M header"),
+            ("printf 'not y4m\n'".to_string(), "Wrong magic word \"not\""),
+            (header.to_string(), "produced no frames for in.mkv"),
+        ] {
+            let error = read_fake_vspipe(&script).await.unwrap_err();
+            assert!(error.contains(expected), "{script}: {error}");
+        }
+        // A truncated header means vspipe stopped early, so its status counts.
+        let error = read_fake_vspipe("printf 'YUV4MPEG2 W2 H2'; exit 2")
+            .await
+            .unwrap_err();
+        assert!(
+            error.contains("vspipe exited with exit status: 2 after 0 frames"),
+            "{error}"
+        );
+        // When sav1n rejects the output, its own error is reported rather
+        // than the failure vspipe gets from the closed pipe, and a vspipe that
+        // is still writing or still working is stopped instead of awaited.
+        for (script, expected) in [
+            (
+                "while printf 'garbage\n'; do :; done; exit 1",
+                "Wrong magic word \"garbage\"",
+            ),
+            (
+                "printf 'YUV4MPEG2 W2 H2 F24:1 C444p10\n'; exec sleep 30",
+                "Unsupported colorspace '444p10'",
+            ),
+        ] {
+            let error = tokio::time::timeout(Duration::from_secs(10), read_fake_vspipe(script))
+                .await
+                .expect("vspipe was awaited instead of stopped")
+                .unwrap_err();
+            assert!(
+                error.contains("invalid Y4M from vspipe"),
+                "{script}: {error}"
+            );
+            assert!(error.contains(expected), "{script}: {error}");
+        }
+    }
+
+    #[tokio::test]
+    async fn next_file_waits_for_vspipe_or_any_task_end() {
+        let can_do_next = Arc::new(Semaphore::new(0));
+        let mut tasks = JoinSet::new();
+        let permits = can_do_next.clone();
+        let current = tasks
+            .spawn(async move {
+                permits.add_permits(1);
+                std::future::pending::<()>().await;
+            })
+            .id();
+        wait_for_next_file(&can_do_next, &mut tasks, current)
+            .await
+            .unwrap();
+        assert_eq!(tasks.len(), 1);
+
+        // Another file finishing does not end the wait for the current one.
+        let mut tasks = JoinSet::new();
+        let (read, has_read) = tokio::sync::oneshot::channel::<()>();
+        let permits = can_do_next.clone();
+        tasks.spawn(async {});
+        let current = tasks
+            .spawn(async move {
+                has_read.await.unwrap();
+                permits.add_permits(1);
+                std::future::pending::<()>().await;
+            })
+            .id();
+        let waiting = tokio::time::timeout(
+            Duration::from_millis(100),
+            wait_for_next_file(&can_do_next, &mut tasks, current),
+        )
+        .await;
+        assert!(waiting.is_err(), "returned before the permit");
+        read.send(()).unwrap();
+        wait_for_next_file(&can_do_next, &mut tasks, current)
+            .await
+            .unwrap();
+        assert_eq!(tasks.len(), 1);
+        assert_eq!(can_do_next.available_permits(), 0);
+
+        // A file that fails before reading its script output never adds the
+        // permit; previously main waited for it forever.
+        let mut tasks = JoinSet::new();
+        let current = tasks
+            .spawn(async { panic!("VapourSynth script failed") })
+            .id();
+        let error = wait_for_next_file(&can_do_next, &mut tasks, current)
+            .await
+            .unwrap_err();
+        assert!(error.is_panic());
+
+        // A file that ends early without failing lets the next one start.
+        let current = tasks.spawn(async {}).id();
+        wait_for_next_file(&can_do_next, &mut tasks, current)
+            .await
+            .unwrap();
+        assert!(tasks.is_empty());
+
+        // An earlier file's failure is reported while the current file is
+        // still reading its script output.
+        tasks.spawn(async { panic!("scene failed") });
+        let current = tasks.spawn(std::future::pending::<()>()).id();
+        let error = wait_for_next_file(&can_do_next, &mut tasks, current)
+            .await
+            .unwrap_err();
+        assert!(error.is_panic());
+    }
+
     #[test]
     fn cli_definition_is_valid() {
         cli().debug_assert();
@@ -1924,6 +2137,7 @@ printf '%s\n' "$count"
             ("vmaf", MetricKind::Vmaf, "95", 0.5),
             ("cvvdp", MetricKind::Cvvdp, "8", 0.05),
             ("butteraugli", MetricKind::Butteraugli, "1.5", 0.05),
+            ("ssimulacra2", MetricKind::Ssimulacra2, "80", 0.5),
         ] {
             let matches = cli()
                 .try_get_matches_from([
@@ -1954,6 +2168,7 @@ printf '%s\n' "$count"
             (MetricKind::Vmaf, 70.0),
             (MetricKind::Cvvdp, 7.0),
             (MetricKind::Butteraugli, 3.0),
+            (MetricKind::Ssimulacra2, 60.0),
         ] {
             let config = cq_search::SearchConfig {
                 min: 10,
@@ -1970,6 +2185,7 @@ printf '%s\n' "$count"
                         MetricKind::Vmaf => 100.0 - cq as f64,
                         MetricKind::Cvvdp => 10.0 - cq as f64 / 10.0,
                         MetricKind::Butteraugli => cq as f64 / 10.0,
+                        MetricKind::Ssimulacra2 => 90.0 - cq as f64,
                     };
                     kind.search_score(native)
                 },
@@ -1982,7 +2198,7 @@ printf '%s\n' "$count"
 
     #[test]
     fn alternative_metrics_require_explicit_targets() {
-        for metric in ["cvvdp", "butteraugli", "unknown"] {
+        for metric in ["cvvdp", "butteraugli", "ssimulacra2", "unknown"] {
             assert!(cli()
                 .try_get_matches_from([
                     "sav1n",
@@ -2013,14 +2229,14 @@ printf '%s\n' "$count"
                 "--cvvdp-display",
                 "standard_4k",
                 "--cvvdp-device",
-                "cpu",
+                "1",
             ])
             .unwrap();
         let config = metric_options(&matches);
         assert_eq!(config.target, 93.0);
         assert_eq!(config.tolerance, 0.0);
         assert_eq!(config.display, "standard_4k");
-        assert_eq!(config.device, "cpu");
+        assert_eq!(config.gpu, 1);
     }
 
     #[test]
@@ -2031,7 +2247,8 @@ printf '%s\n' "$count"
             ("--target", "-inf"),
             ("--tolerance", "NaN"),
             ("--tolerance", "-0.1"),
-            ("--cvvdp-device", "cuda"),
+            ("--metric-gpu", "cuda"),
+            ("--cvvdp-device", "cpu"),
         ] {
             assert!(cli()
                 .try_get_matches_from(
@@ -2051,9 +2268,9 @@ printf '%s\n' "$count"
         assert_eq!(config.target, 95.0);
         assert_eq!(config.tolerance, 0.5);
         assert_eq!(config.display, "standard_fhd");
-        assert_eq!(config.device, "cpu");
+        assert_eq!(config.gpu, 0);
 
-        for metric in ["cvvdp", "butteraugli"] {
+        for metric in ["cvvdp", "butteraugli", "ssimulacra2"] {
             let matches = cli()
                 .try_get_matches_from([
                     "sav1n",
@@ -2068,16 +2285,16 @@ printf '%s\n' "$count"
                     "--tolerance",
                     "0.125",
                     "--cvvdp-display",
-                    "hdr_pq",
-                    "--cvvdp-device",
+                    "standard_hdr_pq",
+                    "--metric-gpu",
                     "2",
                 ])
                 .unwrap();
             let config = metric_options(&matches);
             assert_eq!(config.target, -1.25);
             assert_eq!(config.tolerance, 0.125);
-            assert_eq!(config.display, "hdr_pq");
-            assert_eq!(config.device, "2");
+            assert_eq!(config.display, "standard_hdr_pq");
+            assert_eq!(config.gpu, 2);
         }
     }
 
@@ -2107,6 +2324,15 @@ printf '%s\n' "$count"
                 "--metric",
                 "butteraugli",
             ],
+            vec![
+                "sav1n",
+                "-i",
+                "input.mkv",
+                "-v",
+                "script.vpy",
+                "--metric",
+                "ssimulacra2",
+            ],
         ] {
             assert_eq!(
                 cli().try_get_matches_from(args).unwrap_err().kind(),
@@ -2123,12 +2349,30 @@ printf '%s\n' "$count"
             ("--target", "1e999"),
             ("--tolerance", "inf"),
             ("--tolerance", "not-a-number"),
+            ("--metric-gpu", "-1"),
+            ("--metric-gpu", "1.5"),
+            ("--metric-gpu", "4294967296"),
+            ("--metric-gpu", "cpu"),
             ("--cvvdp-device", "-1"),
-            ("--cvvdp-device", "1.5"),
-            ("--cvvdp-device", "4294967296"),
         ] {
             let args = ["sav1n", "-i", "input.mkv", "-v", "script.vpy", flag, value];
             assert!(cli().try_get_matches_from(args).is_err(), "{flag} {value}");
+        }
+    }
+
+    #[test]
+    fn cli_rejects_encoder_counts_that_cannot_run_a_scene() {
+        for count in ["0", "1"] {
+            let result = cli().try_get_matches_from([
+                "sav1n",
+                "-i",
+                "input.mkv",
+                "-v",
+                "script.vpy",
+                "--encoders",
+                count,
+            ]);
+            assert!(result.is_err(), "--encoders {count}");
         }
     }
 

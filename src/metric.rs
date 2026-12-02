@@ -1,34 +1,42 @@
 //! Native-unit quality metrics. All inputs are compared by decoded frame index.
 //!
-//! Work that depends only on the reference (a decoding frame count, CVVDP's
-//! retimed copy, Butteraugli's color validation) runs once per scene in
-//! `prepare_reference`; each trial then only demuxes to count its packets.
+//! VMAF runs through FFmpeg's libvmaf. CVVDP, Butteraugli and SSIMULACRA2 run
+//! on the GPU through FFVship, the command-line front end of Vship
+//! (https://codeberg.org/Line-fr/Vship), which decodes both inputs with FFMS2
+//! (including x265's raw HEVC; FFVship takes CVVDP's frame rate from the
+//! reference) and converts YUV to linear RGB itself. Each trial writes
+//! FFVship's per-frame JSON into its own work directory; see upstream
+//! src/FFVship.cpp for the format.
 //!
-//! Butteraugli supports BT.709/sRGB SDR only (no tone mapping). Missing reference
-//! tags mean BT.709 limited-range YUV, or full-range sRGB for RGB pixels; missing
-//! trial tags inherit the reference tags. Explicit incompatible tags are rejected.
-//! Two FFmpeg streams emit uncompressed RGB16 PNGs and the next frame pair is
-//! decoded while the current pair is scored: disk storage is two PNGs, not two
-//! entire decoded videos. FFmpeg needs zscale.
-//! CVVDP uses two lossless FFV1 comparison videos, retimed to reference FPS
-//! without frame duplication/dropping; these consume disk proportional to scene
-//! length and are removed by the caller with the work directories. The official
-//! v0.5.7 CLI uses --device and --result (not --gpu). See upstream
-//! pycvvdp/run_cvvdp.py and libjxl/tools/butteraugli_main.cc for result formats.
+//! Work that depends only on the reference (its decoded frame count and color
+//! tags) runs once per scene in `prepare_reference`; each trial then only
+//! demuxes to count its packets.
+//!
+//! Aggregation, in native units:
+//! - CVVDP is temporal: FFVship reports a cumulative score per frame and the
+//!   final entry is the whole-clip JOD.
+//! - Butteraugli is the arithmetic mean of per-frame max-norm (INF-norm)
+//!   distances, the same per-frame value libjxl's butteraugli_main reports.
+//! - SSIMULACRA2 is the arithmetic mean of per-frame scores.
+//!
+//! Encoders are not given the reference's color tags. FFVship interprets
+//! untagged video with defaults chosen from the frame height: BT.709 above 650
+//! lines, otherwise BT.470BG (BT.601 matrix, PAL primaries, gamma 2.8). Pairs
+//! that Vship would convert differently, and tags it cannot convert, are
+//! rejected rather than scored (`vship_color`).
 
 use crate::shutdown::TrackedChild;
 use serde_json::Value;
 use std::path::Path;
 use std::process::{Output, Stdio};
-use tokio::io::{AsyncRead, AsyncReadExt};
-use tokio::process::{ChildStdout, Command};
-use tokio::task::JoinHandle;
+use tokio::process::Command;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum MetricKind {
     Vmaf,
     Cvvdp,
     Butteraugli,
+    Ssimulacra2,
 }
 
 impl MetricKind {
@@ -37,6 +45,7 @@ impl MetricKind {
             Self::Vmaf => "vmaf",
             Self::Cvvdp => "cvvdp",
             Self::Butteraugli => "butteraugli",
+            Self::Ssimulacra2 => "ssimulacra2",
         }
     }
 
@@ -47,6 +56,16 @@ impl MetricKind {
             _ => native,
         }
     }
+
+    /// FFVship's `--metric` value, for metrics computed by Vship.
+    fn vship_metric(self) -> Option<&'static str> {
+        match self {
+            Self::Vmaf => None,
+            Self::Cvvdp => Some("CVVDP"),
+            Self::Butteraugli => Some("Butteraugli"),
+            Self::Ssimulacra2 => Some("SSIMULACRA2"),
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -54,34 +73,23 @@ pub struct MetricConfig {
     pub kind: MetricKind,
     pub target: f64,
     pub tolerance: f64,
+    /// CVVDP display model key (e.g. standard_fhd, standard_hdr_pq).
     pub display: String,
-    pub device: String,
+    /// Vship GPU index (see `FFVship --list-gpu`).
+    pub gpu: u32,
 }
 
-/// Reference facts and metric inputs shared by every trial of one scene.
+/// Reference facts shared by every trial of one scene.
 #[derive(Debug)]
 pub struct PreparedReference {
     path: String,
     info: VideoInfo,
-    /// CVVDP's retimed lossless reference and its container frame rate.
-    cvvdp: Option<(String, f64)>,
-    /// Butteraugli's validated SDR interpretation of the reference.
-    color: Option<SdrColor>,
 }
 
-fn utf8_path(path: &Path) -> Result<&str, String> {
-    path.to_str()
-        .ok_or_else(|| format!("metric work path {} must be UTF-8", path.display()))
-}
-
-fn cvvdp_path(path: &str) -> Result<(), String> {
-    // Upstream CSV does not quote filenames. Parse only the last column;
-    // embedded newlines would make that ambiguous.
-    if path.contains(['\n', '\r']) {
-        return Err("CVVDP input paths cannot contain newlines".into());
-    }
-    Ok(())
-}
+/// Concurrent GPU frames per FFVship process. Several trials run at once (one
+/// per encoder), so keep each process's VRAM use modest. FFVship forces 1 for
+/// CVVDP, whose temporal model needs frames in order.
+const VSHIP_GPU_THREADS: &str = "2";
 
 impl MetricConfig {
     pub fn search_target(&self) -> f64 {
@@ -98,61 +106,29 @@ impl MetricConfig {
                 "metric target must be finite and tolerance must be finite and nonnegative".into(),
             );
         }
-        if self.kind == MetricKind::Cvvdp {
-            if self.display.is_empty() || self.device.is_empty() {
-                return Err(
-                    "CVVDP requires a display and device (defaults: standard_fhd, cpu)".into(),
-                );
-            }
-            cvvdp_device(&self.device)?;
+        if self.kind == MetricKind::Cvvdp && self.display.is_empty() {
+            return Err("CVVDP requires a display model (default: standard_fhd)".into());
         }
         Ok(())
     }
 
-    /// Decode and validate the reference once per scene. The caller owns and
-    /// cleans work_dir, which must outlive every evaluation of this scene.
-    pub async fn prepare_reference(
-        &self,
-        reference: &str,
-        work_dir: &Path,
-    ) -> Result<PreparedReference, String> {
+    /// Decode and probe the reference once per scene, rejecting color tags
+    /// Vship cannot convert.
+    pub async fn prepare_reference(&self, reference: &str) -> Result<PreparedReference, String> {
         self.validate()?;
         let info = probe(reference, Count::Decoded).await?;
-        let mut prepared = PreparedReference {
+        if self.kind.vship_metric().is_some() {
+            vship_color(&info).map_err(|e| format!("reference {reference:?}: {e}"))?;
+        }
+        Ok(PreparedReference {
             path: reference.into(),
             info,
-            cvvdp: None,
-            color: None,
-        };
-        match self.kind {
-            MetricKind::Vmaf => (),
-            MetricKind::Cvvdp => {
-                cvvdp_path(reference)?;
-                tokio::fs::create_dir_all(work_dir).await.map_err(|e| {
-                    format!("create metric work directory {}: {e}", work_dir.display())
-                })?;
-                let video = work_dir.join("cvvdp-reference.mkv");
-                let info = &prepared.info;
-                run(
-                    comparison_command(reference, &video, info, info),
-                    "FFmpeg lossless CVVDP reference preparation",
-                )
-                .await?;
-                let path = utf8_path(&video)?;
-                cvvdp_path(path)?;
-                let retimed = probe(path, Count::Packets).await?;
-                validate_pair(info, &retimed)?;
-                prepared.cvvdp = Some((path.into(), retimed.fps));
-            }
-            MetricKind::Butteraugli => {
-                prepared.color = Some(SdrColor::from_info(&prepared.info, None)?);
-            }
-        }
-        Ok(prepared)
+        })
     }
 
-    /// Return VMAF points, CVVDP JODs, or the arithmetic mean of per-frame
-    /// Butteraugli distances. The caller owns and cleans the unique work_dir.
+    /// Return VMAF points, CVVDP JODs, the arithmetic mean of per-frame
+    /// Butteraugli distances, or the mean per-frame SSIMULACRA2 score. The
+    /// caller owns and cleans the unique work_dir.
     pub async fn evaluate(
         &self,
         reference: &PreparedReference,
@@ -166,8 +142,8 @@ impl MetricConfig {
         tokio::fs::create_dir_all(work_dir)
             .await
             .map_err(|e| format!("create metric work directory {}: {e}", work_dir.display()))?;
-        let score = match self.kind {
-            MetricKind::Vmaf => {
+        let score = match self.kind.vship_metric() {
+            None => {
                 let output = run(
                     vmaf_command(&reference.path, distorted),
                     "FFmpeg libvmaf (requires /usr/local/share/model/vmaf_v0.6.1.json)",
@@ -175,81 +151,29 @@ impl MetricConfig {
                 .await?;
                 parse_vmaf(&String::from_utf8_lossy(&output.stderr))?
             }
-            MetricKind::Cvvdp => {
-                let (ref_path, ref_fps) = reference
-                    .cvvdp
-                    .as_ref()
-                    .ok_or("reference was not prepared for CVVDP")?;
-                cvvdp_path(distorted)?;
-                let result = work_dir.join("cvvdp-result.csv");
+            Some(metric) => {
+                validate_vship_color(reference_info, &distorted_info)?;
+                let result = work_dir.join("vship.json");
                 // Do not accept a stale result from an earlier invocation.
                 match tokio::fs::remove_file(&result).await {
                     Ok(()) => (),
                     Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
-                    Err(e) => return Err(format!("remove stale CVVDP result: {e}")),
-                }
-                let mut backend_config = self.clone();
-                backend_config.device = cvvdp_device(&self.device)?;
-                let test_video = work_dir.join("cvvdp-distorted.mkv");
-                run(
-                    comparison_command(distorted, &test_video, &distorted_info, reference_info),
-                    "FFmpeg lossless CVVDP trial preparation",
-                )
-                .await?;
-                let test_path = utf8_path(&test_video)?;
-                cvvdp_path(test_path)?;
-                let retimed = probe(test_path, Count::Packets).await?;
-                validate_pair(reference_info, &retimed)?;
-                if *ref_fps != retimed.fps {
-                    return Err(
-                        "CVVDP comparison containers report different frame rates after retiming"
-                            .into(),
-                    );
+                    Err(e) => return Err(format!("remove stale FFVship result: {e}")),
                 }
                 let output = run(
-                    cvvdp_command(
-                        &backend_config,
-                        ref_path,
-                        test_path,
-                        &result,
-                        reference_info.fps,
-                    ),
-                    "cvvdp (install current pycvvdp with --device/--result support)",
+                    vship_command(self, metric, &reference.path, distorted, &result),
+                    "FFVship (install the Vulkan build of Vship)",
                 )
                 .await?;
-                if self.device != "cpu"
-                    && String::from_utf8_lossy(&output.stderr).contains("reverting to CPU")
-                {
-                    return Err(format!(
-                        "CVVDP could not use requested GPU {}; {}",
-                        self.device,
-                        diagnostics(&output)
-                    ));
-                }
-                let csv = tokio::fs::read_to_string(&result).await.map_err(|e| {
+                let json = tokio::fs::read_to_string(&result).await.map_err(|e| {
                     format!(
-                        "CVVDP did not produce readable {}: {e}; {}",
+                        "FFVship did not produce readable {}: {e}; {}",
                         result.display(),
                         diagnostics(&output)
                     )
                 })?;
-                parse_cvvdp_csv(&csv).map_err(|e| format!("{e}; {}", diagnostics(&output)))?
-            }
-            MetricKind::Butteraugli => {
-                let ref_color = reference
-                    .color
-                    .as_ref()
-                    .ok_or("reference was not prepared for Butteraugli")?;
-                let test_color = SdrColor::from_info(&distorted_info, Some(ref_color))?;
-                butteraugli(
-                    &reference.path,
-                    distorted,
-                    work_dir,
-                    reference_info,
-                    ref_color,
-                    &test_color,
-                )
-                .await?
+                parse_vship_scores(self.kind, &json, reference_info.frames)
+                    .map_err(|e| format!("{e}; {}", diagnostics(&output)))?
             }
         };
         finite_score(score, self.kind.name())
@@ -307,129 +231,73 @@ pub(crate) fn vmaf_command(reference: &str, distorted: &str) -> Command {
     command
 }
 
-fn cvvdp_device(device: &str) -> Result<String, String> {
-    if device == "cpu" {
-        return Ok("cpu".into());
-    }
-    if !device.is_empty() && device.bytes().all(|b| b.is_ascii_digit()) {
-        let index = device
-            .parse::<u32>()
-            .map_err(|_| "CVVDP GPU index is too large")?;
-        return Ok(format!("cuda:{index}"));
-    }
-    Err(format!("invalid CVVDP device {device:?}: use cpu or a nonnegative GPU index (e.g. 0); official cvvdp v0.5.7 accepts --device cpu/cuda:N, not --gpu"))
-}
-
-/// Preserve decoded samples, replacing only timing. Input -r supplies reference
-/// timing; passthrough (no output -r or fps filter) prevents duplicate/drop.
-/// Strict +pix_fmt refuses implicit
-/// format conversion if FFV1 cannot losslessly represent an input format.
-fn comparison_command(
-    input: &str,
-    output: &Path,
-    info: &VideoInfo,
-    reference: &VideoInfo,
-) -> Command {
-    let mut command = Command::new("ffmpeg");
-    let fps = reference.fps.to_string();
-    let mut filter = format!("settb=AVTB,setpts=N/({fps}*TB)");
-    // setparams changes tags only, not samples. Tag both the frames and encoder
-    // so FFmpeg 8's format negotiation does not request a color conversion.
-    let mut params = Vec::new();
-    for (key, own, fallback) in [
-        ("color_primaries", &info.primaries, &reference.primaries),
-        ("color_trc", &info.transfer, &reference.transfer),
-        ("colorspace", &info.matrix, &reference.matrix),
-        ("range", &info.range, &reference.range),
-    ] {
-        let tag = if unknown(own) { fallback } else { own };
-        if !unknown(tag) {
-            params.push(format!("{key}={tag}"));
-        }
-    }
-    if !params.is_empty() {
-        filter.push_str(&format!(",setparams={}", params.join(":")));
-    }
-    captured(&mut command).args([
-        "-hide_banner",
-        "-nostdin",
-        "-v",
-        "error",
-        "-y",
-        "-xerror",
-        "-threads",
-        "1",
-        "-noautorotate",
-        "-r",
-        &fps,
-        "-i",
-        input,
-        "-map",
-        "0:v:0",
-        "-an",
-        "-sn",
-        "-dn",
-        "-vf",
-        &filter,
-        "-fps_mode",
-        "passthrough",
-        "-c:v",
-        "ffv1",
-        "-level",
-        "3",
-        "-threads",
-        "1",
-        "-filter_threads",
-        "1",
-        "-pix_fmt",
-        &format!("+{}", info.pixel_format),
-    ]);
-    // Elementary streams may omit color tags; inherit missing tags from the
-    // reference, but retain any explicit trial tags for the metric to interpret.
-    for (flag, own, fallback) in [
-        ("-color_primaries", &info.primaries, &reference.primaries),
-        ("-color_trc", &info.transfer, &reference.transfer),
-        ("-colorspace", &info.matrix, &reference.matrix),
-        ("-color_range", &info.range, &reference.range),
-    ] {
-        let tag = if unknown(own) { fallback } else { own };
-        if !unknown(tag) {
-            command.args([flag, tag]);
-        }
-    }
-    command.arg("-f").arg("matroska").arg(output);
-    command
-}
-
-fn cvvdp_command(
+fn vship_command(
     config: &MetricConfig,
+    metric: &str,
     reference: &str,
     distorted: &str,
     result: &Path,
-    fps: f64,
 ) -> Command {
-    let mut command = Command::new("cvvdp");
-    captured(&mut command)
-        .args([
-            "--test",
-            distorted,
-            "--ref",
-            reference,
-            "--display",
-            &config.display,
-            "--device",
-            &config.device,
-            "--metric",
-            "cvvdp",
-            "--count-frames",
-            // Elementary streams can have guessed rates. Reference timing governs
-            // the temporal model; the validated pairs still align by frame index.
-            "--fps",
-            &fps.to_string(),
-            "--result",
-        ])
-        .arg(result);
+    let mut command = Command::new("FFVship");
+    captured(&mut command).args([
+        "--source",
+        reference,
+        "--encoded",
+        distorted,
+        "--metric",
+        metric,
+        "--gpu-id",
+        &config.gpu.to_string(),
+        // One decoder per process: trials of other scenes run concurrently.
+        "--threads",
+        "1",
+        "--gpu-threads",
+        VSHIP_GPU_THREADS,
+    ]);
+    if config.kind == MetricKind::Cvvdp {
+        command.args(["--displayModel", &config.display]);
+    }
+    command.arg("--json").arg(result);
     command
+}
+
+/// Aggregate FFVship's per-frame JSON (`[[s], ...]`, or `[[qnorm, 3norm,
+/// infnorm], ...]` for Butteraugli) after checking every frame was scored.
+fn parse_vship_scores(kind: MetricKind, json: &str, frames: u64) -> Result<f64, String> {
+    let label = kind.name();
+    // FFVship prints non-finite values as bare nan/inf, which is not JSON.
+    let rows: Vec<Vec<f64>> = serde_json::from_str(json)
+        .map_err(|e| format!("invalid FFVship {label} JSON (non-finite score?): {e}"))?;
+    if rows.len() as u64 != frames {
+        return Err(format!(
+            "FFVship scored {} frames, expected {frames}; refusing to score a truncated pair",
+            rows.len()
+        ));
+    }
+    let (width, column) = match kind {
+        MetricKind::Butteraugli => (3, 2),
+        _ => (1, 0),
+    };
+    let mut scores = Vec::with_capacity(rows.len());
+    for (frame, row) in rows.iter().enumerate() {
+        if row.len() != width {
+            return Err(format!(
+                "FFVship {label} frame {frame} has {} values, expected {width}",
+                row.len()
+            ));
+        }
+        let score = finite_score(row[column], label)?;
+        if kind == MetricKind::Butteraugli && score < 0.0 {
+            return Err(format!("Butteraugli returned a negative distance: {score}"));
+        }
+        scores.push(score);
+    }
+    let last = *scores.last().ok_or("FFVship returned no frame scores")?;
+    Ok(match kind {
+        // Cumulative per-frame scores; the final one covers the whole clip.
+        MetricKind::Cvvdp => last,
+        _ => scores.iter().sum::<f64>() / scores.len() as f64,
+    })
 }
 
 async fn run(command: Command, label: &str) -> Result<Output, String> {
@@ -493,52 +361,11 @@ fn parse_vmaf(stderr: &str) -> Result<f64, String> {
     parse_number(values[0], "VMAF")
 }
 
-fn parse_cvvdp_csv(csv: &str) -> Result<f64, String> {
-    let mut lines = csv.lines().filter(|line| !line.trim().is_empty());
-    let header = lines.next().ok_or("CVVDP result CSV is empty")?;
-    let columns: Vec<_> = header.split(',').map(str::trim).collect();
-    if columns.len() != 3
-        || columns[0] != "test"
-        || columns[1] != "reference"
-        || !columns[2].eq_ignore_ascii_case("cvvdp")
-    {
-        return Err(format!(
-            "unexpected CVVDP CSV header: {header:?}; expected test, reference, CVVDP"
-        ));
-    }
-    let row = lines.next().ok_or("CVVDP result CSV has no prediction")?;
-    if lines.next().is_some() {
-        return Err(
-            "CVVDP result CSV contains multiple predictions; expected one video pair".into(),
-        );
-    }
-    // Upstream emits unquoted paths, including commas; the metric is always last.
-    let (_, value) = row
-        .rsplit_once(',')
-        .ok_or("CVVDP CSV prediction has no score column")?;
-    parse_number(value, "CVVDP")
-}
-
-fn parse_butteraugli(stdout: &str) -> Result<f64, String> {
-    // The first line is the distance, not the following `3-norm:` diagnostic.
-    let first = stdout
-        .lines()
-        .next()
-        .ok_or("butteraugli_main returned no distance")?;
-    let score = parse_number(first, "Butteraugli")?;
-    if score < 0.0 {
-        return Err(format!("Butteraugli returned a negative distance: {score}"));
-    }
-    Ok(score)
-}
-
 #[derive(Debug)]
 struct VideoInfo {
     width: u64,
     height: u64,
     frames: u64,
-    fps: f64,
-    pixel_format: String,
     primaries: String,
     transfer: String,
     matrix: String,
@@ -552,7 +379,7 @@ enum Count {
     /// Demux only. IVF holds one temporal unit or superframe per shown frame,
     /// raw HEVC is parsed into access units, and FFV1 stores frames
     /// individually. The metric's own decoding (FFmpeg with -xerror, or
-    /// Butteraugli's decoded frame count) catches undecodable trials.
+    /// FFVship's per-frame score count) catches undecodable trials.
     Packets,
 }
 
@@ -575,7 +402,7 @@ impl Count {
 async fn probe(path: &str, count: Count) -> Result<VideoInfo, String> {
     let mut command = Command::new("ffprobe");
     let entries = format!(
-        "stream=width,height,{},avg_frame_rate,r_frame_rate,pix_fmt,color_primaries,color_transfer,color_space,color_range",
+        "stream=width,height,{},color_primaries,color_transfer,color_space,color_range",
         count.key()
     );
     captured(&mut command).args([
@@ -619,20 +446,10 @@ fn parse_probe(bytes: &[u8], count: Count) -> Result<VideoInfo, String> {
             .ok_or_else(|| format!("missing/zero {key}; a complete decodable video is required"))
     };
     let text = |key: &str| stream[key].as_str().unwrap_or("unknown").to_owned();
-    let fps = ["avg_frame_rate", "r_frame_rate"]
-        .iter()
-        .find_map(|key| {
-            let (n, d) = stream[*key].as_str()?.split_once('/')?;
-            let rate = n.parse::<f64>().ok()? / d.parse::<f64>().ok()?;
-            (rate.is_finite() && rate > 0.0).then_some(rate)
-        })
-        .ok_or("missing valid video frame rate")?;
     Ok(VideoInfo {
         width: integer("width")?,
         height: integer("height")?,
         frames: integer(count.key())?,
-        fps,
-        pixel_format: text("pix_fmt"),
         primaries: text("color_primaries"),
         transfer: text("color_transfer"),
         matrix: text("color_space"),
@@ -650,346 +467,122 @@ fn validate_pair(reference: &VideoInfo, distorted: &VideoInfo) -> Result<(), Str
     Ok(())
 }
 
-#[derive(Debug)]
-struct SdrColor {
-    transfer: String,
-    matrix: String,
-    range: String,
+fn unspecified(tag: &str) -> bool {
+    matches!(tag, "unknown" | "unspecified" | "")
 }
 
-fn unknown(tag: &str) -> bool {
-    matches!(tag, "unknown" | "unspecified" | "reserved" | "")
+/// How FFVship converts a stream to linear RGB, resolved from its ffprobe tags
+/// exactly as upstream src/ffvship_utility/ffmpegToVshipColorFormat.hpp
+/// (v5.1.2) does. Values name Vship's math, so tags Vship computes
+/// identically compare equal.
+#[derive(Debug, PartialEq)]
+struct VshipColor {
+    matrix: &'static str,
+    transfer: &'static str,
+    primaries: &'static str,
+    range: &'static str,
 }
 
-impl SdrColor {
-    fn from_info(info: &VideoInfo, fallback: Option<&Self>) -> Result<Self, String> {
-        let rgb = info.pixel_format.starts_with("rgb")
-            || info.pixel_format.starts_with("bgr")
-            || info.pixel_format.starts_with("gbr");
-        let transfer = if unknown(&info.transfer) {
-            fallback.map(|c| c.transfer.as_str()).unwrap_or(if rgb {
-                "iec61966-2-1"
-            } else {
-                "bt709"
-            })
-        } else {
-            &info.transfer
-        };
-        let matrix = if rgb {
-            "gbr"
-        } else if unknown(&info.matrix) {
-            fallback
-                .filter(|c| c.matrix != "gbr")
-                .map(|c| c.matrix.as_str())
-                .unwrap_or("bt709")
-        } else {
-            &info.matrix
-        };
-        let range = if unknown(&info.range) {
-            if rgb {
-                "pc"
-            } else {
-                fallback.map(|c| c.range.as_str()).unwrap_or("tv")
-            }
-        } else {
-            &info.range
-        };
-        if (!unknown(&info.primaries) && info.primaries != "bt709")
-            || !matches!(transfer, "bt709" | "iec61966-2-1")
-            || !matches!(matrix, "bt709" | "gbr")
-            || !matches!(range, "tv" | "pc")
-        {
-            return Err(format!("Butteraugli supports only BT.709/sRGB SDR; HDR/wide-gamut or unsupported color tags found: primaries={}, transfer={}, matrix={}, range={}. Use a metric/display with HDR support, or explicitly convert to SDR before encoding; no implicit tone mapping is performed", info.primaries, info.transfer, info.matrix, info.range));
-        }
-        Ok(Self {
-            transfer: transfer.into(),
-            matrix: matrix.into(),
-            range: range.into(),
-        })
-    }
+/// Matrix tags FFVship converts.
+const VSHIP_MATRICES: [&str; 9] = [
+    "gbr",
+    "bt709",
+    "bt470bg",
+    "smpte170m",
+    "ycgco",
+    "bt2020nc",
+    "bt2020c",
+    "ycgco-re",
+    "ycgco-ro",
+];
 
-    fn filter(&self) -> String {
-        format!("zscale=pin=bt709:tin={}:min={}:rin={}:p=bt709:t=iec61966-2-1:m=gbr:r=full,format=gbrp16le,format=rgb48be", self.transfer, self.matrix, if self.range == "pc" { "full" } else { "limited" })
-    }
+fn vship_color(info: &VideoInfo) -> Result<VshipColor, String> {
+    let unsupported = |key: &str, tag: &str| {
+        format!("Vship does not support {key} {tag:?}; FFVship would reject it")
+    };
+    // An untagged matrix is guessed from the height. The matrix then chooses
+    // the defaults for untagged transfer and primaries: BT.470BG (PAL, gamma
+    // 2.8) or BT.2020/PQ, otherwise BT.709. Note SMPTE 170M has BT.470BG's
+    // coefficients but does not select the PAL defaults.
+    let matrix_tag = match info.matrix.as_str() {
+        tag if unspecified(tag) && info.height > 650 => "bt709",
+        tag if unspecified(tag) => "bt470bg",
+        tag => *VSHIP_MATRICES
+            .iter()
+            .find(|matrix| **matrix == tag)
+            .ok_or_else(|| unsupported("matrix", tag))?,
+    };
+    let (default_transfer, default_primaries) = match matrix_tag {
+        "bt470bg" => ("gamma2.8", "bt470bg"),
+        "bt2020nc" | "bt2020c" => ("pq", "bt2020"),
+        _ => ("bt709", "bt709"),
+    };
+    let transfer = match info.transfer.as_str() {
+        tag if unspecified(tag) => default_transfer,
+        // Vship's BT.709 curve is a pure 2.4 gamma, used for BT.2020 too.
+        "bt709" | "bt2020-10" | "bt2020-12" => "bt709",
+        "bt470m" => "gamma2.2",
+        // BT.601 (SMPTE 170M) is implemented as gamma 2.8, like BT.470BG.
+        "bt470bg" | "smpte170m" => "gamma2.8",
+        "smpte240m" => "smpte240m",
+        "linear" => "linear",
+        "iec61966-2-1" => "srgb",
+        "smpte2084" => "pq",
+        "smpte428" => "smpte428",
+        "arib-std-b67" => "hlg",
+        tag => return Err(unsupported("transfer", tag)),
+    };
+    let primaries = match info.primaries.as_str() {
+        tag if unspecified(tag) => default_primaries,
+        "bt709" => "bt709",
+        "bt470m" => "bt470m",
+        "bt470bg" => "bt470bg",
+        // Vship treats SMPTE 240M primaries as SMPTE 170M.
+        "smpte170m" | "smpte240m" => "smpte170m",
+        "bt2020" => "bt2020",
+        "smpte432" => "display-p3",
+        tag => return Err(unsupported("primaries", tag)),
+    };
+    let range = match info.range.as_str() {
+        tag if unspecified(tag) => "limited",
+        "tv" => "limited",
+        "pc" => "full",
+        tag => return Err(unsupported("range", tag)),
+    };
+    let matrix = match matrix_tag {
+        "gbr" => "rgb",
+        "smpte170m" => "bt470bg",
+        tag => tag,
+    };
+    Ok(VshipColor {
+        matrix,
+        transfer,
+        primaries,
+        range,
+    })
 }
 
-fn png_command(path: &str, color: &SdrColor) -> Command {
-    let mut command = Command::new("ffmpeg");
-    captured(&mut command).args([
-        "-hide_banner",
-        "-nostdin",
-        "-v",
-        "error",
-        "-xerror",
-        "-threads",
-        "1",
-        "-noautorotate",
-        "-i",
-        path,
-        "-map",
-        "0:v:0",
-        "-an",
-        "-sn",
-        "-dn",
-        "-vf",
-        &color.filter(),
-        "-fps_mode",
-        "passthrough",
-        "-threads",
-        "1",
-        "-filter_threads",
-        "1",
-        "-c:v",
-        "png",
-        // Deflate dominates 16-bit PNG encoding (about 50x slower at the
-        // default level) and the files are only read back once.
-        "-compression_level",
-        "0",
-        "-pix_fmt",
-        "rgb48be",
-        "-f",
-        "image2pipe",
-        "pipe:1",
-    ]);
-    command
-}
-
-struct PngStream {
-    child: TrackedChild,
-    stdout: ChildStdout,
-    stderr: JoinHandle<std::io::Result<Vec<u8>>>,
-}
-
-impl PngStream {
-    fn start(path: &str, color: &SdrColor) -> Result<Self, String> {
-        let mut child = TrackedChild::spawn(png_command(path, color))
-            .map_err(|e| format!("start FFmpeg RGB16 PNG decoder for {path:?}: {e}"))?;
-        let stdout = child
-            .stdout
-            .take()
-            .ok_or("FFmpeg PNG decoder has no stdout")?;
-        let mut stderr = child
-            .stderr
-            .take()
-            .ok_or("FFmpeg PNG decoder has no stderr")?;
-        let stderr = tokio::spawn(async move {
-            let mut bytes = Vec::new();
-            stderr.read_to_end(&mut bytes).await?;
-            Ok(bytes)
-        });
-        Ok(Self {
-            child,
-            stdout,
-            stderr,
-        })
-    }
-
-    async fn finish(mut self) -> Result<(), String> {
-        let status = self
-            .child
-            .wait()
-            .await
-            .map_err(|e| format!("wait for FFmpeg PNG decoder: {e}"))?;
-        let stderr = (&mut self.stderr)
-            .await
-            .map_err(|e| format!("read FFmpeg decoder diagnostics: {e}"))?
-            .map_err(|e| format!("read FFmpeg decoder stderr: {e}"))?;
-        if !status.success() {
-            return Err(format!(
-                "FFmpeg RGB16 PNG decoder failed ({status}); requires zscale and PNG support: {}",
-                tail(&stderr)
-            ));
-        }
-        Ok(())
-    }
-}
-
-/// Read exactly one PNG from image2pipe. Chunks are bounded before allocating;
-/// IHDR is checked to catch resolution changes and accidental 8-bit conversion.
-async fn read_png<R: AsyncRead + Unpin>(
-    reader: &mut R,
-    info: &VideoInfo,
-) -> Result<Option<Vec<u8>>, String> {
-    let mut signature = [0u8; 8];
-    let read = reader
-        .read(&mut signature[..1])
-        .await
-        .map_err(|e| format!("read PNG stream: {e}"))?;
-    if read == 0 {
-        return Ok(None);
-    }
-    reader
-        .read_exact(&mut signature[1..])
-        .await
-        .map_err(|e| format!("truncated PNG signature: {e}"))?;
-    if signature != *b"\x89PNG\r\n\x1a\n" {
-        return Err("invalid PNG stream signature".into());
-    }
-    // Generous bound for uncompressed RGB16, filter bytes, and PNG metadata.
-    let limit = info
-        .width
-        .checked_mul(info.height)
-        .and_then(|n| n.checked_mul(8))
-        .and_then(|n| n.checked_add(1_048_576))
-        .and_then(|n| usize::try_from(n).ok())
-        .ok_or("video dimensions overflow PNG buffer size")?;
-    let mut png = signature.to_vec();
-    let mut first = true;
-    loop {
-        let mut header = [0u8; 8];
-        reader
-            .read_exact(&mut header)
-            .await
-            .map_err(|e| format!("truncated PNG chunk: {e}"))?;
-        let length = u32::from_be_bytes(header[..4].try_into().unwrap()) as usize;
-        let new_len = png
-            .len()
-            .checked_add(12)
-            .and_then(|n| n.checked_add(length))
-            .filter(|&n| n <= limit)
-            .ok_or("PNG frame exceeds bounded RGB16 buffer size")?;
-        let start = png.len();
-        png.extend_from_slice(&header);
-        png.resize(new_len, 0);
-        reader
-            .read_exact(&mut png[start + 8..])
-            .await
-            .map_err(|e| format!("truncated PNG chunk payload: {e}"))?;
-        if first {
-            if &header[4..] != b"IHDR" || length != 13 {
-                return Err("PNG stream missing IHDR".into());
-            }
-            let data = &png[start + 8..start + 21];
-            let width = u32::from_be_bytes(data[..4].try_into().unwrap()) as u64;
-            let height = u32::from_be_bytes(data[4..8].try_into().unwrap()) as u64;
-            if (width, height) != (info.width, info.height) || data[8] != 16 || data[9] != 2 {
-                return Err(format!(
-                    "expected {}x{} 16-bit RGB PNG, got {width}x{height} depth={} color_type={}",
-                    info.width, info.height, data[8], data[9]
-                ));
-            }
-            first = false;
-        }
-        if &header[4..] == b"IEND" {
-            if length != 0 {
-                return Err("invalid PNG IEND length".into());
-            }
-            return Ok(Some(png));
-        }
-    }
-}
-
-#[derive(Default)]
-struct MeanDistance {
-    count: u64,
-    mean: f64,
-}
-
-impl MeanDistance {
-    fn push(&mut self, distance: f64) -> Result<(), String> {
-        finite_score(distance, "Butteraugli frame")?;
-        if distance < 0.0 {
-            return Err("Butteraugli frame distance must be nonnegative".into());
-        }
-        self.count += 1;
-        // Incremental arithmetic mean avoids a sum overflowing on long videos.
-        self.mean += (distance - self.mean) / self.count as f64;
-        Ok(())
-    }
-
-    fn finish(&self, expected: u64) -> Result<f64, String> {
-        if self.count == 0 || self.count != expected {
-            return Err(format!(
-                "Butteraugli evaluated {} frames, expected {expected}",
-                self.count
-            ));
-        }
-        finite_score(self.mean, "Butteraugli mean")
-    }
-}
-
-/// Read the next frame from both decoders, which must end together.
-async fn read_pair<R: AsyncRead + Unpin>(
-    reference: &mut R,
-    distorted: &mut R,
-    info: &VideoInfo,
-) -> Result<Option<(Vec<u8>, Vec<u8>)>, String> {
-    match tokio::try_join!(read_png(reference, info), read_png(distorted, info))? {
-        (None, None) => Ok(None),
-        (Some(r), Some(d)) => Ok(Some((r, d))),
-        _ => Err("Butteraugli reference and trial decoders produced different frame counts; refusing partial score".into()),
-    }
-}
-
-async fn butteraugli(
-    reference: &str,
-    distorted: &str,
-    work_dir: &Path,
-    info: &VideoInfo,
-    ref_color: &SdrColor,
-    test_color: &SdrColor,
-) -> Result<f64, String> {
-    let mut reference = PngStream::start(reference, ref_color)?;
-    let mut distorted = PngStream::start(distorted, test_color)?;
-    let mut mean = MeanDistance::default();
-    let scoring = async {
-        let mut next = read_pair(&mut reference.stdout, &mut distorted.stdout, info).await?;
-        let mut decoded = 0u64;
-        while let Some((r, d)) = next {
-            // Never reuse a filename for different frame pixels. Besides making
-            // the scorer's inputs identifiable, this avoids stale image-viewer
-            // caches and mixed-frame snapshots of two independently updated files.
-            let ref_png = work_dir.join(format!("butteraugli-{decoded:06}-reference.png"));
-            let test_png = work_dir.join(format!("butteraugli-{decoded:06}-distorted.png"));
-            decoded += 1;
-            if decoded > info.frames {
-                return Err("Butteraugli decoded more frames than the preflight count; refusing partial score".into());
-            }
-            tokio::try_join!(tokio::fs::write(&ref_png, r), tokio::fs::write(&test_png, d))
-                .map_err(|e| format!("write Butteraugli frame pair: {e}"))?;
-            let mut command = Command::new("butteraugli_main");
-            captured(&mut command)
-                .arg(&ref_png)
-                .arg(&test_png)
-                .args(["--colorspace", "RGB_D65_SRG_Rel_SRG"]);
-            // Decode the following pair while this one is scored.
-            let (output, following) = tokio::join!(
-                run(command, "libjxl butteraugli_main (requires PNG support)"),
-                read_pair(&mut reference.stdout, &mut distorted.stdout, info),
-            );
-            let output = output.map_err(|e| format!("Butteraugli frame {}: {e}", decoded - 1))?;
-            let distance = parse_butteraugli(&String::from_utf8_lossy(&output.stdout))
-                .map_err(|e| format!("Butteraugli frame {}: {e}; {}", decoded - 1, diagnostics(&output)))?;
-            mean.push(distance)?;
-            // Keep disk use bounded, but only remove inputs after the scorer
-            // has exited; failed pairs remain until the caller cleans up.
-            tokio::try_join!(tokio::fs::remove_file(&ref_png), tokio::fs::remove_file(&test_png))
-                .map_err(|e| format!("remove Butteraugli frame pair: {e}"))?;
-            next = following?;
-        }
-        Ok::<(), String>(())
-    }
-    .await;
-    if let Err(error) = scoring {
-        // Stop readers before waiting: either decoder may be blocked on stdout.
-        let _ = reference.child.start_kill();
-        let _ = distorted.child.start_kill();
-        let (r, d) = tokio::join!(reference.finish(), distorted.finish());
+fn validate_vship_color(reference: &VideoInfo, distorted: &VideoInfo) -> Result<(), String> {
+    let reference = vship_color(reference).map_err(|e| format!("reference: {e}"))?;
+    let distorted = vship_color(distorted).map_err(|e| format!("trial: {e}"))?;
+    if reference != distorted {
         return Err(format!(
-            "{error}; reference decoder: {}; distorted decoder: {}",
-            r.err().unwrap_or_default(),
-            d.err().unwrap_or_default()
+            "Vship would interpret the reference and trial colors differently (reference {reference:?}, trial {distorted:?}). Encoders are not given the reference's color tags, so the processed scene must not carry tags that differ from what the trial encodes report"
         ));
     }
-    let (r, d) = tokio::join!(reference.finish(), distorted.finish());
-    r?;
-    d?;
-    mean.finish(info.frames)
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const ALL_KINDS: [MetricKind; 4] = [
+        MetricKind::Vmaf,
+        MetricKind::Cvvdp,
+        MetricKind::Butteraugli,
+        MetricKind::Ssimulacra2,
+    ];
 
     fn config(kind: MetricKind) -> MetricConfig {
         MetricConfig {
@@ -997,7 +590,7 @@ mod tests {
             target: 1.5,
             tolerance: 0.1,
             display: "standard_fhd".into(),
-            device: "cpu".into(),
+            gpu: 0,
         }
     }
 
@@ -1010,7 +603,7 @@ mod tests {
     }
 
     fn info() -> VideoInfo {
-        parse_probe(br#"{"streams":[{"width":64,"height":48,"nb_read_frames":"3","avg_frame_rate":"24/1","pix_fmt":"yuv420p","color_primaries":"bt709","color_transfer":"bt709","color_space":"bt709","color_range":"tv"}]}"#, Count::Decoded).unwrap()
+        parse_probe(br#"{"streams":[{"width":64,"height":48,"nb_read_frames":"3","avg_frame_rate":"24/1","color_primaries":"bt709","color_transfer":"bt709","color_space":"bt709","color_range":"tv"}]}"#, Count::Decoded).unwrap()
     }
 
     #[test]
@@ -1024,7 +617,7 @@ mod tests {
 
     #[test]
     fn native_units_and_search_direction() {
-        for kind in [MetricKind::Vmaf, MetricKind::Cvvdp, MetricKind::Butteraugli] {
+        for kind in ALL_KINDS {
             let c = config(kind);
             assert_eq!(
                 c.search_target(),
@@ -1036,7 +629,9 @@ mod tests {
             );
             assert_eq!(c.search_tolerance(), 0.1);
             assert!(!kind.name().is_empty());
+            assert_eq!(kind.vship_metric().is_none(), kind == MetricKind::Vmaf);
         }
+        assert_eq!(MetricKind::Ssimulacra2.name(), "ssimulacra2");
         assert_eq!(
             parse_vmaf("[libvmaf] VMAF score: 95.125000\n").unwrap(),
             95.125
@@ -1059,34 +654,95 @@ mod tests {
     }
 
     #[test]
-    fn cvvdp_uses_official_device_and_structured_result() {
-        let command = cvvdp_command(
-            &config(MetricKind::Cvvdp),
-            "ref.mkv",
-            "test.hevc",
-            Path::new("result.csv"),
-            24.0,
-        );
-        let a = args(&command);
-        for pair in [
-            ["--device", "cpu"],
-            ["--display", "standard_fhd"],
-            ["--result", "result.csv"],
-            ["--test", "test.hevc"],
-            ["--ref", "ref.mkv"],
-            ["--fps", "24"],
+    fn ffvship_receives_metric_gpu_and_display() {
+        for (kind, metric) in [
+            (MetricKind::Cvvdp, "CVVDP"),
+            (MetricKind::Butteraugli, "Butteraugli"),
+            (MetricKind::Ssimulacra2, "SSIMULACRA2"),
         ] {
-            assert!(a.windows(2).any(|a| a == pair));
+            let mut c = config(kind);
+            c.gpu = 3;
+            c.display = "standard_hdr_pq".into();
+            assert_eq!(kind.vship_metric(), Some(metric));
+            let command = vship_command(
+                &c,
+                metric,
+                "ref.mkv",
+                "trial dir/trial.ivf",
+                Path::new("out.json"),
+            );
+            assert_eq!(command.as_std().get_program(), "FFVship");
+            let a = args(&command);
+            for pair in [
+                ["--source", "ref.mkv"],
+                ["--encoded", "trial dir/trial.ivf"],
+                ["--metric", metric],
+                ["--gpu-id", "3"],
+                ["--threads", "1"],
+                ["--gpu-threads", VSHIP_GPU_THREADS],
+                ["--json", "out.json"],
+            ] {
+                assert!(a.windows(2).any(|a| a == pair), "{kind:?} {pair:?}");
+            }
+            assert_eq!(
+                a.windows(2)
+                    .any(|a| a == ["--displayModel", "standard_hdr_pq"]),
+                kind == MetricKind::Cvvdp
+            );
         }
-        assert!(!a.iter().any(|a| a == "--gpu"));
+    }
+
+    #[test]
+    fn vship_scores_aggregate_per_metric() {
+        let single = "[[90], [80.5], [69.5]]";
         assert_eq!(
-            parse_cvvdp_csv("test, reference, CVVDP\ncomma,in,test, ref, 9.1256\n").unwrap(),
-            9.1256
+            parse_vship_scores(MetricKind::Ssimulacra2, single, 3).unwrap(),
+            80.0
+        );
+        // CVVDP scores are cumulative; the last frame covers the whole clip.
+        assert_eq!(
+            parse_vship_scores(MetricKind::Cvvdp, single, 3).unwrap(),
+            69.5
+        );
+        // Butteraugli reports [QNorm, 3-Norm, INF-Norm]; average the max norm.
+        let butter = "[[0.5, 0.75, 1.0], [0.5, 0.75, 2.0], [0.5, 0.75, 6.0]]";
+        assert_eq!(
+            parse_vship_scores(MetricKind::Butteraugli, butter, 3).unwrap(),
+            3.0
+        );
+        assert_eq!(
+            parse_vship_scores(MetricKind::Ssimulacra2, "[[-12.5]]", 1).unwrap(),
+            -12.5
         );
     }
 
     #[test]
-    fn parsers_reject_missing_ambiguous_and_nonfinite_scores() {
+    fn vship_scores_reject_truncated_malformed_and_nonfinite_results() {
+        for (kind, json, frames, message) in [
+            (MetricKind::Ssimulacra2, "[[1], [2]]", 3, "scored 2 frames"),
+            (MetricKind::Cvvdp, "[]", 1, "scored 0 frames"),
+            (MetricKind::Ssimulacra2, "[[1, 2]]", 1, "expected 1"),
+            (MetricKind::Butteraugli, "[[1]]", 1, "expected 3"),
+            (MetricKind::Ssimulacra2, "[[nan]]", 1, "invalid FFVship"),
+            (MetricKind::Cvvdp, "[[inf]]", 1, "invalid FFVship"),
+            (MetricKind::Ssimulacra2, "", 1, "invalid FFVship"),
+            (MetricKind::Ssimulacra2, "{}", 1, "invalid FFVship"),
+            (MetricKind::Ssimulacra2, "[[\"1\"]]", 1, "invalid FFVship"),
+            (MetricKind::Ssimulacra2, "[[1e999]]", 1, "invalid FFVship"),
+            (
+                MetricKind::Butteraugli,
+                "[[0, 0, -1]]",
+                1,
+                "negative distance",
+            ),
+        ] {
+            let error = parse_vship_scores(kind, json, frames).unwrap_err();
+            assert!(error.contains(message), "{json}: {error}");
+        }
+    }
+
+    #[test]
+    fn vmaf_parser_rejects_missing_ambiguous_and_nonfinite_scores() {
         for text in [
             "",
             "VMAF score: NaN",
@@ -1096,32 +752,117 @@ mod tests {
         ] {
             assert!(parse_vmaf(text).is_err(), "{text}");
         }
-        for text in [
-            "",
-            "test, reference, PSNR\na,b,4",
-            "test, reference, CVVDP\na,b,NaN",
-            "test, reference, CVVDP\na,b,9\nc,d,8",
-            "test, reference, CVVDP\n",
+    }
+
+    fn color(height: u64, matrix: &str, transfer: &str, primaries: &str, range: &str) -> VideoInfo {
+        let mut video = info();
+        video.height = height;
+        video.matrix = matrix.into();
+        video.transfer = transfer.into();
+        video.primaries = primaries.into();
+        video.range = range.into();
+        video
+    }
+
+    #[test]
+    fn vship_color_follows_upstream_defaults() {
+        let resolved = |v: &VideoInfo| {
+            let c = vship_color(v).unwrap();
+            (c.matrix, c.transfer, c.primaries, c.range)
+        };
+        // Untagged HD is BT.709; untagged SD is BT.470BG with PAL defaults.
+        assert_eq!(
+            resolved(&color(1080, "unknown", "unknown", "unknown", "unknown")),
+            ("bt709", "bt709", "bt709", "limited")
+        );
+        assert_eq!(
+            resolved(&color(576, "unknown", "", "unspecified", "tv")),
+            ("bt470bg", "gamma2.8", "bt470bg", "limited")
+        );
+        // An explicit BT.470BG matrix picks the same defaults at any height.
+        assert_eq!(
+            resolved(&color(1080, "bt470bg", "unknown", "unknown", "pc")),
+            ("bt470bg", "gamma2.8", "bt470bg", "full")
+        );
+        // SMPTE 170M has BT.470BG coefficients but keeps BT.709 defaults.
+        assert_eq!(
+            resolved(&color(480, "smpte170m", "unknown", "unknown", "tv")),
+            ("bt470bg", "bt709", "bt709", "limited")
+        );
+        // BT.2020 matrices default to PQ and BT.2020 primaries.
+        assert_eq!(
+            resolved(&color(2160, "bt2020nc", "unknown", "unknown", "tv")),
+            ("bt2020nc", "pq", "bt2020", "limited")
+        );
+        // Tag aliases that Vship computes identically.
+        assert_eq!(
+            resolved(&color(1080, "bt709", "bt2020-12", "smpte240m", "tv")),
+            ("bt709", "bt709", "smpte170m", "limited")
+        );
+        assert_eq!(
+            resolved(&color(1080, "bt709", "smpte170m", "bt709", "tv")).1,
+            "gamma2.8"
+        );
+        for (video, message) in [
+            (
+                color(1080, "ictcp", "bt709", "bt709", "tv"),
+                "matrix \"ictcp\"",
+            ),
+            (
+                color(1080, "reserved", "bt709", "bt709", "tv"),
+                "matrix \"reserved\"",
+            ),
+            (
+                color(1080, "bt709", "log100", "bt709", "tv"),
+                "transfer \"log100\"",
+            ),
+            (
+                color(1080, "bt709", "bt709", "film", "tv"),
+                "primaries \"film\"",
+            ),
+            (
+                color(1080, "bt709", "bt709", "bt709", "bogus"),
+                "range \"bogus\"",
+            ),
         ] {
-            assert!(parse_cvvdp_csv(text).is_err(), "{text}");
-        }
-        assert_eq!(parse_butteraugli("1.25\n3-norm: 0.8\n").unwrap(), 1.25);
-        for text in ["", "NaN", "inf", "-1", "3-norm: 1.2"] {
-            assert!(parse_butteraugli(text).is_err());
+            let error = vship_color(&video).unwrap_err();
+            assert!(error.contains(message), "{error}");
         }
     }
 
     #[test]
-    fn mean_includes_every_frame_and_validates_count() {
-        let mut mean = MeanDistance::default();
-        assert!(mean.finish(0).is_err());
-        for value in [1.0, 2.0, 6.0] {
-            mean.push(value).unwrap();
-        }
-        assert_eq!(mean.finish(3).unwrap(), 3.0);
-        assert!(mean.finish(2).is_err());
-        assert!(mean.push(f64::INFINITY).is_err());
-        assert!(mean.push(-1.0).is_err());
+    fn vship_color_pairs_must_convert_identically() {
+        let untagged_sd = color(160, "unknown", "unknown", "unknown", "tv");
+        // sav1n's pipeline: neither side carries matrix/transfer/primaries.
+        validate_vship_color(&untagged_sd, &untagged_sd).unwrap();
+        validate_vship_color(
+            &untagged_sd,
+            &color(160, "bt470bg", "bt470bg", "bt470bg", ""),
+        )
+        .unwrap();
+        // SMPTE 170M looks equivalent but Vship then assumes BT.709 primaries
+        // and transfer, unlike the untagged SD reference.
+        let error = validate_vship_color(
+            &untagged_sd,
+            &color(160, "smpte170m", "unknown", "unknown", "tv"),
+        )
+        .unwrap_err();
+        assert!(error.contains("differently"), "{error}");
+        let untagged_hd = color(1080, "unknown", "unknown", "unknown", "unknown");
+        validate_vship_color(&color(1080, "bt709", "bt709", "bt709", "tv"), &untagged_hd).unwrap();
+        assert!(
+            validate_vship_color(&color(1080, "bt709", "bt709", "bt709", "pc"), &untagged_hd)
+                .is_err()
+        );
+        let hdr = color(2160, "bt2020nc", "smpte2084", "bt2020", "tv");
+        validate_vship_color(&hdr, &color(2160, "bt2020nc", "unknown", "unknown", "tv")).unwrap();
+        assert!(
+            validate_vship_color(&hdr, &color(2160, "unknown", "unknown", "unknown", "tv"))
+                .is_err()
+        );
+        let error = validate_vship_color(&hdr, &color(2160, "bt2020nc", "log100", "bt2020", "tv"))
+            .unwrap_err();
+        assert!(error.starts_with("trial: "), "{error}");
     }
 
     #[test]
@@ -1146,52 +887,8 @@ mod tests {
     }
 
     #[test]
-    fn sdr_conversion_is_explicit_and_hdr_is_rejected() {
-        let mut i = info();
-        let c = SdrColor::from_info(&i, None).unwrap();
-        let a = args(&png_command("ref.mkv", &c));
-        assert!(a
-            .iter()
-            .any(|a| a.contains("tin=bt709:min=bt709:rin=limited")));
-        assert!(a.iter().any(|a| a.contains("t=iec61966-2-1:m=gbr:r=full")));
-        assert!(a.windows(2).any(|a| a == ["-pix_fmt", "rgb48be"]));
-        assert!(a.windows(2).any(|a| a == ["-compression_level", "0"]));
-        for transfer in ["smpte2084", "arib-std-b67", "linear"] {
-            i.transfer = transfer.into();
-            assert!(SdrColor::from_info(&i, None).unwrap_err().contains("HDR"));
-        }
-        i.transfer = "unknown".into();
-        assert_eq!(SdrColor::from_info(&i, Some(&c)).unwrap().transfer, "bt709");
-        i.primaries = "bt2020".into();
-        assert!(SdrColor::from_info(&i, None).is_err());
-    }
-
-    #[test]
-    fn cvvdp_device_indices_translate_and_retiming_never_resamples() {
-        assert_eq!(cvvdp_device("cpu").unwrap(), "cpu");
-        assert_eq!(cvvdp_device("0").unwrap(), "cuda:0");
-        assert_eq!(cvvdp_device("12").unwrap(), "cuda:12");
-        for device in ["", "-1", "cuda:0", "garbage", "9999999999999999"] {
-            assert!(cvvdp_device(device).is_err());
-        }
-        let a = args(&comparison_command(
-            "trial.hevc",
-            Path::new("comparison.mkv"),
-            &info(),
-            &info(),
-        ));
-        assert!(a.windows(2).any(|a| a == ["-fps_mode", "passthrough"]));
-        assert!(a.windows(2).any(|a| a == ["-c:v", "ffv1"]));
-        assert!(a.windows(2).any(|a| a == ["-pix_fmt", "+yuv420p"]));
-        assert!(a
-            .windows(2)
-            .any(|a| a[0] == "-vf" && a[1].starts_with("settb=AVTB,setpts=N/(24*TB)")));
-        assert!(!a.iter().any(|a| a.contains("fps=")));
-    }
-
-    #[test]
-    fn config_validation_and_input_paths() {
-        for kind in [MetricKind::Vmaf, MetricKind::Cvvdp, MetricKind::Butteraugli] {
+    fn config_validation() {
+        for kind in ALL_KINDS {
             let c = config(kind);
             assert!(c.validate().is_ok());
             for (target, tolerance) in [
@@ -1212,54 +909,25 @@ mod tests {
             let mut zero = c.clone();
             zero.tolerance = 0.0;
             assert!(zero.validate().is_ok());
+            let mut no_display = c.clone();
+            no_display.display.clear();
+            assert_eq!(
+                no_display.validate().is_err(),
+                kind == MetricKind::Cvvdp,
+                "{kind:?}"
+            );
         }
-        let mut c = config(MetricKind::Cvvdp);
-        c.display.clear();
-        assert!(c.validate().unwrap_err().contains("display and device"));
-        c.display = "standard_fhd".into();
-        c.device.clear();
-        assert!(c.validate().unwrap_err().contains("display and device"));
-        c.device = "-1".into();
-        assert!(c.validate().unwrap_err().contains("invalid CVVDP device"));
-        c.device = "00012".into();
-        assert!(c.validate().is_ok());
-        assert_eq!(cvvdp_device(&c.device).unwrap(), "cuda:12");
-        assert!(cvvdp_device("4294967296")
-            .unwrap_err()
-            .contains("too large"));
-
-        assert_eq!(
-            utf8_path(Path::new("work dir/test.mkv")).unwrap(),
-            "work dir/test.mkv"
-        );
-        assert!(cvvdp_path("comma,in path.mkv").is_ok());
-        for path in ["one\ntwo", "one\rtwo"] {
-            assert!(cvvdp_path(path).unwrap_err().contains("newlines"));
-        }
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn non_utf8_work_path_is_rejected() {
-        use std::os::unix::ffi::OsStrExt;
-        let path = Path::new(std::ffi::OsStr::from_bytes(b"work/\xff"));
-        assert!(utf8_path(path).unwrap_err().contains("must be UTF-8"));
     }
 
     #[tokio::test]
     async fn invalid_config_fails_before_reference_probe() {
         let mut c = config(MetricKind::Vmaf);
         c.target = f64::NAN;
-        let error = c
-            .prepare_reference("does-not-exist", Path::new("unused"))
-            .await
-            .unwrap_err();
+        let error = c.prepare_reference("does-not-exist").await.unwrap_err();
         assert!(error.contains("metric target must be finite"));
         let prepared = PreparedReference {
             path: "unused".into(),
             info: info(),
-            cvvdp: None,
-            color: None,
         };
         let error = c
             .evaluate(&prepared, "does-not-exist", Path::new("unused"))
@@ -1269,12 +937,10 @@ mod tests {
     }
 
     #[test]
-    fn probe_parses_fallback_rates_and_reports_invalid_fields() {
-        let data = br#"{"streams":[{"width":"64","height":48,"nb_read_packets":3,"avg_frame_rate":"0/0","r_frame_rate":"24000/1001"}]}"#;
+    fn probe_parses_fields_and_reports_invalid_ones() {
+        let data = br#"{"streams":[{"width":"64","height":48,"nb_read_packets":3}]}"#;
         let video = parse_probe(data, Count::Packets).unwrap();
         assert_eq!((video.width, video.height, video.frames), (64, 48, 3));
-        assert_eq!(video.fps, 24000.0 / 1001.0);
-        assert_eq!(video.pixel_format, "unknown");
         assert_eq!(video.primaries, "unknown");
         assert_eq!(video.transfer, "unknown");
         assert_eq!(video.matrix, "unknown");
@@ -1296,14 +962,6 @@ mod tests {
                 r#"{"streams":[{"width":64,"height":48,"nb_read_frames":"N/A","avg_frame_rate":"24/1"}]}"#,
                 "missing/zero nb_read_frames",
             ),
-            (
-                r#"{"streams":[{"width":64,"height":48,"nb_read_frames":3,"avg_frame_rate":"24/0","r_frame_rate":"-1/1"}]}"#,
-                "missing valid video frame rate",
-            ),
-            (
-                r#"{"streams":[{"width":64,"height":48,"nb_read_frames":3,"avg_frame_rate":"bad","r_frame_rate":"0/1"}]}"#,
-                "missing valid video frame rate",
-            ),
         ] {
             let error = parse_probe(json.as_bytes(), Count::Decoded).unwrap_err();
             assert!(error.contains(message), "{json}: {error}");
@@ -1311,141 +969,11 @@ mod tests {
     }
 
     #[test]
-    fn sdr_defaults_inheritance_and_invalid_tags() {
-        let mut video = info();
-        video.primaries = "unspecified".into();
-        video.transfer = "reserved".into();
-        video.matrix = "unknown".into();
-        video.range.clear();
-        let yuv = SdrColor::from_info(&video, None).unwrap();
-        assert_eq!(
-            (&*yuv.transfer, &*yuv.matrix, &*yuv.range),
-            ("bt709", "bt709", "tv")
-        );
-        for pixel_format in ["rgb24", "bgr24", "gbrp"] {
-            video.pixel_format = pixel_format.into();
-            let rgb = SdrColor::from_info(&video, None).unwrap();
-            assert_eq!(
-                (&*rgb.transfer, &*rgb.matrix, &*rgb.range),
-                ("iec61966-2-1", "gbr", "pc")
-            );
-            assert!(rgb.filter().contains("tin=iec61966-2-1:min=gbr:rin=full"));
-            let inherited = SdrColor::from_info(&video, Some(&yuv)).unwrap();
-            assert_eq!(
-                (&*inherited.transfer, &*inherited.matrix, &*inherited.range),
-                ("bt709", "gbr", "pc")
-            );
-        }
-        let rgb = SdrColor::from_info(&video, None).unwrap();
-        video.pixel_format = "yuv420p".into();
-        let inherited = SdrColor::from_info(&video, Some(&rgb)).unwrap();
-        assert_eq!(
-            (&*inherited.transfer, &*inherited.matrix, &*inherited.range),
-            ("iec61966-2-1", "bt709", "pc")
-        );
-        video.matrix = "bt2020nc".into();
-        assert!(SdrColor::from_info(&video, None)
-            .unwrap_err()
-            .contains("matrix=bt2020nc"));
-        video.matrix = "bt709".into();
-        video.range = "invalid".into();
-        assert!(SdrColor::from_info(&video, None)
-            .unwrap_err()
-            .contains("range=invalid"));
-    }
-
-    #[test]
-    fn comparison_command_inherits_only_missing_color_tags() {
-        let mut trial = info();
-        trial.primaries = "unknown".into();
-        trial.transfer = "unspecified".into();
-        trial.matrix = "bt2020nc".into();
-        trial.range = "reserved".into();
-        let mut reference = info();
-        reference.transfer = "unknown".into();
-        let a = args(&comparison_command(
-            "input",
-            Path::new("out.mkv"),
-            &trial,
-            &reference,
-        ));
-        assert!(a.windows(2).any(|p| p == ["-color_primaries", "bt709"]));
-        assert!(!a.iter().any(|arg| arg == "-color_trc"));
-        assert!(a.windows(2).any(|p| p == ["-colorspace", "bt2020nc"]));
-        assert!(a.windows(2).any(|p| p == ["-color_range", "tv"]));
-        let filter = &a[a.iter().position(|arg| arg == "-vf").unwrap() + 1];
-        assert!(filter.contains("setparams=color_primaries=bt709:colorspace=bt2020nc:range=tv"));
-        for tag in [
-            &mut trial.primaries,
-            &mut trial.transfer,
-            &mut trial.matrix,
-            &mut trial.range,
-            &mut reference.primaries,
-            &mut reference.transfer,
-            &mut reference.matrix,
-            &mut reference.range,
-        ] {
-            *tag = "unknown".into();
-        }
-        let a = args(&comparison_command(
-            "input",
-            Path::new("out.mkv"),
-            &trial,
-            &reference,
-        ));
-        let filter = &a[a.iter().position(|arg| arg == "-vf").unwrap() + 1];
-        assert!(!filter.contains("setparams"));
-        assert!(!a.iter().any(|arg| arg == "-color_range"));
-    }
-
-    #[test]
-    fn csv_and_diagnostic_edge_cases() {
-        assert_eq!(
-            parse_cvvdp_csv("\n test, reference, CvVdP \n\n a,b, 0 \n\n").unwrap(),
-            0.0
-        );
-        assert!(parse_cvvdp_csv("test,reference,cvvdp\nno-score")
-            .unwrap_err()
-            .contains("no score column"));
-        assert_eq!(parse_butteraugli("0\n3-norm: 2").unwrap(), 0.0);
+    fn diagnostic_tails_are_bounded() {
         let bytes = [vec![b'x'; 100], vec![b'y'; 8192]].concat();
         assert_eq!(tail(&bytes), "y".repeat(8192));
         assert_eq!(tail(b"  diagnostic \n"), "diagnostic");
         assert_eq!(tail(b"\xff"), "\u{fffd}");
-    }
-
-    #[tokio::test]
-    async fn png_stream_reports_chunk_errors_and_dimension_overflow() {
-        let png = png_fixture(16);
-        let mut missing_ihdr = png.clone();
-        missing_ihdr[12..16].copy_from_slice(b"IDAT");
-        let mut wrong_color = png.clone();
-        wrong_color[25] = 6;
-        let mut bad_iend = png.clone();
-        bad_iend[33..37].copy_from_slice(&1u32.to_be_bytes());
-        bad_iend.push(0);
-        for (bytes, message) in [
-            (&png[..10], "truncated PNG chunk"),
-            (&png[..20], "truncated PNG chunk payload"),
-            (missing_ihdr.as_slice(), "missing IHDR"),
-            (wrong_color.as_slice(), "color_type=6"),
-            (bad_iend.as_slice(), "invalid PNG IEND length"),
-        ] {
-            let error = read_png(&mut &bytes[..], &info()).await.unwrap_err();
-            assert!(error.contains(message), "{error}");
-        }
-        let mut huge = info();
-        huge.width = u64::MAX;
-        assert!(read_png(&mut png.as_slice(), &huge)
-            .await
-            .unwrap_err()
-            .contains("overflow"));
-        let mut reference = png.as_slice();
-        let mut distorted = b"bad".as_slice();
-        assert!(read_pair(&mut reference, &mut distorted, &info())
-            .await
-            .unwrap_err()
-            .contains("truncated PNG signature"));
     }
 
     #[cfg(unix)]
@@ -1456,6 +984,23 @@ mod tests {
         let output = run(command, "test metric").await.unwrap();
         assert_eq!(output.stdout, b"score");
         assert_eq!(diagnostics(&output), "stderr: warning; stdout: score");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn subprocess_failure_is_not_a_score() {
+        let mut command = Command::new("sh");
+        captured(&mut command).args(["-c", "echo actionable-error >&2; exit 7"]);
+        let error = run(command, "test metric").await.unwrap_err();
+        assert!(error.contains("actionable-error"));
+        assert!(error.contains('7'));
+        assert!(run(
+            Command::new("sav1n-nonexistent-metric-test"),
+            "missing metric"
+        )
+        .await
+        .unwrap_err()
+        .contains("PATH"));
     }
 
     // Each scenario scopes its mock environment to this task. No process-wide
@@ -1491,246 +1036,146 @@ case "$MOCK_SCENARIO" in
   probe_stderr) printf 'decode warning' >&2; exit 0 ;;
   probe_bad_json) printf '{'; exit 0 ;;
 esac
-width=64 height=48 frames=3 rate=24/1 primaries=bt709
+width=64 height=48 frames=3 rate=24/1 primaries=bt709 matrix=bt709
+case "$MOCK_SCENARIO" in reference_color_*) matrix=ictcp ;; esac
 case "$MOCK_SCENARIO" in
-  smoke_vmaf|smoke_cvvdp|smoke_butteraugli)
-    height=64; frames=8; rate=24000/1001
+  smoke_*)
+    width=128; height=128; frames=8; rate=24000/1001
     case "$last" in *short.mkv) frames=7 ;; esac ;;
-  smoke_retime) rate=24000/1001 ;;
 esac
 case "$MOCK_SCENARIO:$last" in
-  dimension_mismatch:*trial.mkv) width=32 ;;
-  frame_mismatch:*trial.mkv) frames=2 ;;
-  retime_ref_bad_frames:*cvvdp-reference.mkv) frames=2 ;;
-  retime_trial_bad_frames:*cvvdp-distorted.mkv) frames=2 ;;
-  retimed_fps_mismatch:*cvvdp-distorted.mkv) rate=25/1 ;;
-  prepare_color_error:*) primaries=bt2020 ;;
-  butter_color_invalid:*trial.mkv) primaries=bt2020 ;;
+  dimension_mismatch:*trial*) width=32 ;;
+  frame_mismatch:*trial*) frames=2 ;;
+  color_mismatch:*trial*) primaries=bt2020 ;;
 esac
-printf '{"streams":[{"width":%s,"height":%s,"nb_read_frames":"%s","nb_read_packets":"%s","avg_frame_rate":"%s","pix_fmt":"yuv420p","color_primaries":"%s","color_transfer":"bt709","color_space":"bt709","color_range":"tv"}]}' "$width" "$height" "$frames" "$frames" "$rate" "$primaries"
+printf '{"streams":[{"width":%s,"height":%s,"nb_read_frames":"%s","nb_read_packets":"%s","avg_frame_rate":"%s","color_primaries":"%s","color_transfer":"bt709","color_space":"%s","color_range":"tv"}]}' "$width" "$height" "$frames" "$frames" "$rate" "$primaries" "$matrix"
 "##,
         );
-        let encode_png = |png: &[u8]| png.iter().map(|b| format!("\\{b:03o}")).collect::<String>();
-        let png = png_fixture(16);
-        let mut square_png = png.clone();
-        square_png[20..24].copy_from_slice(&64u32.to_be_bytes());
-        let ffmpeg = r##"#!/bin/sh
-png=0 md5=0 prev= input= first_input= last=
+        install(
+            "ffmpeg",
+            r##"#!/bin/sh
+first_input= prev= last=
 for arg do
-  if [ "$prev" = -i ]; then
-    input=$arg
-    if [ -z "$first_input" ]; then first_input=$arg; fi
-  fi
-  if [ "$arg" = image2pipe ]; then png=1; fi
-  if [ "$arg" = framemd5 ]; then md5=1; fi
+  if [ "$prev" = -i ] && [ -z "$first_input" ]; then first_input=$arg; fi
   prev=$arg; last=$arg
 done
-if [ "$png" = 1 ]; then
-  count=3 square=0
-  case "$MOCK_SCENARIO" in
-    butter_too_many) count=4 ;;
-    butter_too_few) count=2 ;;
-    butter_stream_mismatch) case "$input" in *trial.mkv) count=2 ;; esac ;;
-    butter_stream_invalid) printf 'bad'; exit 0 ;;
-    smoke_butteraugli) count=8; square=1 ;;
-  esac
-  while [ "$count" -gt 0 ]; do
-    if [ "$square" = 1 ]; then printf 'SQUARE_PNG_BYTES'; else printf 'PNG_BYTES'; fi
-    count=$((count - 1))
-  done
-  if [ "$MOCK_SCENARIO" = butter_decoder_failure ]; then
-    printf 'decoder broke' >&2; exit 4
-  fi
-  exit 0
-fi
 case "$MOCK_SCENARIO:$last" in
-  retime_ref_fail:*cvvdp-reference.mkv|retime_trial_fail:*cvvdp-distorted.mkv)
-    printf 'retime failed' >&2; exit 5 ;;
   vmaf_failure:-) printf 'vmaf failed' >&2; exit 6 ;;
   vmaf_invalid:-) printf 'VMAF score: NaN\n' >&2; exit 0 ;;
 esac
-if [ "$md5" = 1 ]; then
-  printf '# frame hashes\n0,0,0,1,4608,hash1\n0,1,1,1,4608,hash2\n0,2,2,1,4608,hash3\n'
-elif [ "$last" = - ]; then
+if [ "$last" = - ]; then
   score=94.5
   case "$first_input" in *degraded.mkv) score=50 ;; esac
   printf '[libvmaf] VMAF score: %s\n' "$score" >&2
 else
-  : > "$last"
+  printf 'generated %s' "$first_input" > "$last"
 fi
-"##
-        .replace("SQUARE_PNG_BYTES", &encode_png(&square_png))
-        .replace("PNG_BYTES", &encode_png(&png));
-        install("ffmpeg", &ffmpeg);
+"##,
+        );
         install(
-            "cvvdp",
+            "FFVship",
             r##"#!/bin/sh
 while [ "$#" -gt 0 ]; do
   case "$1" in
-    --result) result=$2; shift 2 ;;
-    --device) device=$2; shift 2 ;;
-    --fps) fps=$2; shift 2 ;;
-    --display) display=$2; shift 2 ;;
+    --source) source=$2; shift 2 ;;
+    --encoded) encoded=$2; shift 2 ;;
+    --metric) metric=$2; shift 2 ;;
+    --gpu-id) gpu=$2; shift 2 ;;
+    --displayModel) display=$2; shift 2 ;;
+    --json) json=$2; shift 2 ;;
     *) shift ;;
   esac
 done
-case "$MOCK_SCENARIO:$fps:$display" in
-  smoke_cvvdp:23.976*:standard_fhd|*:24:standard_fhd) ;;
-  *) printf 'wrong CVVDP arguments' >&2; exit 8 ;;
-esac
+printf 'Metric Processing Progress (Frames)\n'
 case "$MOCK_SCENARIO" in
-  cvvdp_failure) printf 'cvvdp failed' >&2; exit 7 ;;
-  cvvdp_gpu_fallback)
-    if [ "$device" != cuda:2 ]; then printf 'wrong GPU device' >&2; exit 8; fi
-    printf 'reverting to CPU' >&2; exit 0 ;;
-  cvvdp_missing_result) printf 'no result' >&2; exit 0 ;;
-  cvvdp_bad_result) printf 'test,reference,cvvdp\na,b,NaN\n' > "$result"; exit 0 ;;
+  vship_failure) printf 'Vulkan device lost' >&2; exit 1 ;;
+  vship_missing_result) exit 0 ;;
+  vship_bad_result) printf '[[nan], [1], [2]]' > "$json"; exit 0 ;;
+  vship_truncated) printf '[[1], [2]]' > "$json"; exit 0 ;;
+  vship_gpu) [ "$gpu" = 2 ] || { printf 'wrong gpu %s' "$gpu" >&2; exit 2; } ;;
+  # FFMS2 reads x265's raw HEVC directly; no remux is needed.
+  vship_hevc) [ "$encoded" = trial.hevc ] || { printf 'raw HEVC was not passed through' >&2; exit 2; } ;;
 esac
-if [ "$device" != cpu ]; then printf 'wrong CPU device' >&2; exit 8; fi
-score=8.75
-case "$result" in */degraded/*) score=5 ;; esac
-printf 'test,reference,cvvdp\na,b,%s\n' "$score" > "$result"
-"##,
-        );
-        install(
-            "butteraugli_main",
-            r##"#!/bin/sh
-if [ "$3" != --colorspace ] || [ "$4" != RGB_D65_SRG_Rel_SRG ]; then
-  printf 'wrong colorspace' >&2; exit 8
-fi
-case "$MOCK_SCENARIO" in
-  butter_failed) printf 'butter failed' >&2; exit 9 ;;
-  butter_score_error) printf 'NaN\n'; exit 0 ;;
-  butter_success)
-    counter="${0%/*}/../butter-frame-count"
-    count=0
-    if [ -f "$counter" ]; then read -r count < "$counter"; fi
-    count=$((count + 1))
-    printf '%s\n' "$count" > "$counter"
-    printf '%s\n3-norm: 0.5\n' "$count"
-    exit 0 ;;
+[ "$source" = ref.mkv ] || [ "${source##*/}" = ref.mkv ] || { printf 'wrong source' >&2; exit 2; }
+[ -n "$gpu" ] || { printf 'missing gpu' >&2; exit 2; }
+frames=3
+case "$MOCK_SCENARIO" in smoke_*) frames=8 ;; esac
+base=2
+case "$encoded" in *degraded.mkv) base=5 ;; esac
+case "$metric" in
+  CVVDP)
+    [ "$display" = standard_fhd ] || { printf 'wrong display' >&2; exit 2; }
+    # Cumulative scores; only the last is the clip score.
+    out= i=0
+    while [ "$i" -lt "$frames" ]; do out="$out[$((10 - base - frames + i + 1))], "; i=$((i + 1)); done ;;
+  Butteraugli)
+    [ -z "$display" ] || { printf 'unexpected display' >&2; exit 2; }
+    out= i=1
+    while [ "$i" -le "$frames" ]; do out="$out[0.1, 0.2, $((base + i - 2))], "; i=$((i + 1)); done ;;
+  SSIMULACRA2)
+    out= i=1
+    while [ "$i" -le "$frames" ]; do out="$out[$((100 - 10 * base + i - 2))], "; i=$((i + 1)); done ;;
+  *) printf 'unknown metric %s' "$metric" >&2; exit 2 ;;
 esac
-score=1.25
-case "$1" in */degraded/*) score=3 ;; esac
-printf '%s\n3-norm: 0.5\n' "$score"
+printf '[%s]' "${out%, }" > "$json"
 "##,
         );
         let scenarios = [
-            "probe_failure",
-            "probe_stderr",
-            "probe_bad_json",
-            "reference_newline",
-            "prepare_dir_error",
-            "prepare_color_error",
-            "retime_ref_fail",
-            "retime_ref_bad_frames",
-            "prepare_non_utf8",
-            "vmaf_success",
-            "vmaf_failure",
-            "vmaf_invalid",
-            "dimension_mismatch",
-            "frame_mismatch",
-            "evaluate_workdir_error",
-            "unprepared_cvvdp",
-            "unprepared_butter",
-            "trial_newline",
-            "stale_result_remove_error",
-            "retime_trial_fail",
-            "retime_trial_bad_frames",
-            "retimed_fps_mismatch",
-            "cvvdp_trial_non_utf8",
-            "cvvdp_success",
-            "cvvdp_failure",
-            "cvvdp_gpu_fallback",
-            "cvvdp_missing_result",
-            "cvvdp_bad_result",
-            "butter_success",
-            "butter_color_invalid",
-            "butter_failed",
-            "butter_score_error",
-            "butter_too_many",
-            "butter_too_few",
-            "butter_stream_mismatch",
-            "butter_stream_invalid",
-            "butter_decoder_failure",
-            "butter_write_error",
+            ("probe_failure", MetricKind::Ssimulacra2),
+            ("probe_stderr", MetricKind::Butteraugli),
+            ("probe_bad_json", MetricKind::Cvvdp),
+            ("reference_color_unsupported", MetricKind::Butteraugli),
+            ("reference_color_ignored_by_vmaf", MetricKind::Vmaf),
+            ("vmaf_success", MetricKind::Vmaf),
+            ("vmaf_failure", MetricKind::Vmaf),
+            ("vmaf_invalid", MetricKind::Vmaf),
+            ("dimension_mismatch", MetricKind::Ssimulacra2),
+            ("frame_mismatch", MetricKind::Cvvdp),
+            ("color_mismatch", MetricKind::Butteraugli),
+            ("evaluate_workdir_error", MetricKind::Ssimulacra2),
+            ("stale_result_remove_error", MetricKind::Ssimulacra2),
+            ("cvvdp_success", MetricKind::Cvvdp),
+            ("butter_success", MetricKind::Butteraugli),
+            ("ssimulacra2_success", MetricKind::Ssimulacra2),
+            ("vship_gpu", MetricKind::Ssimulacra2),
+            ("vship_hevc", MetricKind::Ssimulacra2),
+            ("vship_failure", MetricKind::Cvvdp),
+            ("vship_missing_result", MetricKind::Butteraugli),
+            ("vship_bad_result", MetricKind::Ssimulacra2),
+            ("vship_truncated", MetricKind::Ssimulacra2),
         ];
-        for scenario in scenarios {
+        for (scenario, kind) in scenarios {
             let work = root.join(scenario);
             std::fs::create_dir(&work).unwrap();
             TEST_METRIC_ENV
                 .scope((bin.clone(), scenario.into()), async {
-                    mock_metric_scenario(scenario, &work).await;
+                    mock_metric_scenario(scenario, kind, &work).await;
                 })
                 .await;
         }
         // Exercise the smoke-test orchestration with fakes; these runs do not
-        // validate metric quality or FFmpeg's frame preservation. The ignored
-        // real-tool tests below perform those checks separately.
-        for kind in [MetricKind::Vmaf, MetricKind::Cvvdp, MetricKind::Butteraugli] {
+        // validate metric quality. The ignored real-tool tests below do.
+        for kind in ALL_KINDS {
             TEST_METRIC_ENV
                 .scope((bin.clone(), format!("smoke_{}", kind.name())), async {
                     real_metric_smoke(kind).await;
                 })
                 .await;
         }
-        TEST_METRIC_ENV
-            .scope((bin, "smoke_retime".into()), async {
-                lossless_retime_smoke().await;
-            })
-            .await;
     }
 
     #[cfg(unix)]
-    async fn mock_metric_scenario(scenario: &str, work: &Path) {
-        use std::os::unix::ffi::OsStringExt;
-        let non_utf8 = || work.join(std::ffi::OsString::from_vec(b"non-utf8-\xff".to_vec()));
-        let mut c = config(
-            if scenario.starts_with("butter_") || scenario == "prepare_color_error" {
-                MetricKind::Butteraugli
-            } else if scenario.starts_with("cvvdp_")
-                || scenario.starts_with("retime")
-                || matches!(
-                    scenario,
-                    "reference_newline"
-                        | "prepare_dir_error"
-                        | "prepare_non_utf8"
-                        | "trial_newline"
-                        | "stale_result_remove_error"
-                )
-            {
-                MetricKind::Cvvdp
-            } else {
-                MetricKind::Vmaf
-            },
-        );
-        if scenario == "cvvdp_gpu_fallback" {
-            c.device = "2".into();
+    async fn mock_metric_scenario(scenario: &str, kind: MetricKind, work: &Path) {
+        let mut c = config(kind);
+        if scenario == "vship_gpu" {
+            c.gpu = 2;
         }
-        let ref_work = if scenario == "prepare_non_utf8" {
-            non_utf8()
-        } else {
-            work.join("reference")
-        };
-        if scenario == "prepare_dir_error" {
-            std::fs::write(&ref_work, b"file").unwrap();
-        }
-        let reference = if scenario == "reference_newline" {
-            "ref\n.mkv"
-        } else {
-            "ref.mkv"
-        };
-        let prepared = c.prepare_reference(reference, &ref_work).await;
+        let prepared = c.prepare_reference("ref.mkv").await;
         let expected_prepare_error = match scenario {
             "probe_failure" => Some("probe failed"),
             "probe_stderr" => Some("could not cleanly read"),
             "probe_bad_json" => Some("ffprobe JSON"),
-            "reference_newline" => Some("cannot contain newlines"),
-            "prepare_dir_error" => Some("create metric work directory"),
-            "prepare_color_error" => Some("HDR/wide-gamut"),
-            "retime_ref_fail" => Some("retime failed"),
-            "retime_ref_bad_frames" => Some("frame count mismatch"),
-            "prepare_non_utf8" => Some("must be UTF-8"),
+            "reference_color_unsupported" => Some("matrix \"ictcp\""),
             _ => None,
         };
         if let Some(message) = expected_prepare_error {
@@ -1739,40 +1184,21 @@ printf '%s\n3-norm: 0.5\n' "$score"
             return;
         }
         let prepared = prepared.unwrap();
-        if scenario == "unprepared_cvvdp" {
-            c.kind = MetricKind::Cvvdp;
-        }
-        if scenario == "unprepared_butter" {
-            c.kind = MetricKind::Butteraugli;
-        }
-        let eval_work = if scenario == "cvvdp_trial_non_utf8" {
-            non_utf8()
-        } else {
-            work.join("evaluation")
-        };
-        if scenario == "evaluate_workdir_error" {
-            std::fs::write(&eval_work, b"file").unwrap();
-        }
-        if matches!(
-            scenario,
-            "stale_result_remove_error"
-                | "cvvdp_success"
-                | "cvvdp_missing_result"
-                | "butter_write_error"
-        ) {
-            std::fs::create_dir_all(&eval_work).unwrap();
-            if scenario == "stale_result_remove_error" {
-                std::fs::create_dir(eval_work.join("cvvdp-result.csv")).unwrap();
-            } else if scenario == "butter_write_error" {
-                std::fs::create_dir(eval_work.join("butteraugli-000000-reference.png")).unwrap();
-            } else {
-                std::fs::write(eval_work.join("cvvdp-result.csv"), b"stale result").unwrap();
+        let eval_work = work.join("evaluation");
+        match scenario {
+            "evaluate_workdir_error" => std::fs::write(&eval_work, b"file").unwrap(),
+            "stale_result_remove_error" => {
+                std::fs::create_dir_all(eval_work.join("vship.json")).unwrap()
             }
+            "ssimulacra2_success" | "vship_missing_result" => {
+                std::fs::create_dir_all(&eval_work).unwrap();
+                std::fs::write(eval_work.join("vship.json"), b"[[0], [0], [0]]").unwrap();
+            }
+            _ => (),
         }
-        let trial = if scenario == "trial_newline" {
-            "trial\n.mkv"
-        } else {
-            "trial.mkv"
+        let trial = match scenario {
+            "vship_hevc" => "trial.hevc",
+            _ => "trial.mkv",
         };
         let result = c.evaluate(&prepared, trial, &eval_work).await;
         let expected_error = match scenario {
@@ -1780,28 +1206,13 @@ printf '%s\n3-norm: 0.5\n' "$score"
             "vmaf_invalid" => Some("non-finite score"),
             "dimension_mismatch" => Some("dimension mismatch"),
             "frame_mismatch" => Some("frame count mismatch"),
+            "color_mismatch" => Some("primaries: \"bt2020\""),
             "evaluate_workdir_error" => Some("create metric work directory"),
-            "unprepared_cvvdp" => Some("reference was not prepared for CVVDP"),
-            "unprepared_butter" => Some("reference was not prepared for Butteraugli"),
-            "trial_newline" => Some("cannot contain newlines"),
-            "stale_result_remove_error" => Some("remove stale CVVDP result"),
-            "retime_trial_fail" => Some("retime failed"),
-            "retime_trial_bad_frames" => Some("frame count mismatch"),
-            "retimed_fps_mismatch" => Some("different frame rates after retiming"),
-            "cvvdp_trial_non_utf8" => Some("must be UTF-8"),
-            "cvvdp_failure" => Some("cvvdp failed"),
-            "cvvdp_gpu_fallback" => Some("could not use requested GPU 2"),
-            "cvvdp_missing_result" => Some("did not produce readable"),
-            "cvvdp_bad_result" => Some("non-finite score"),
-            "butter_color_invalid" => Some("HDR/wide-gamut"),
-            "butter_failed" => Some("butter failed"),
-            "butter_score_error" => Some("non-finite score"),
-            "butter_too_many" => Some("decoded more frames"),
-            "butter_too_few" => Some("evaluated 2 frames, expected 3"),
-            "butter_stream_mismatch" => Some("different frame counts"),
-            "butter_stream_invalid" => Some("truncated PNG signature"),
-            "butter_decoder_failure" => Some("decoder broke"),
-            "butter_write_error" => Some("write Butteraugli frame pair"),
+            "stale_result_remove_error" => Some("remove stale FFVship result"),
+            "vship_failure" => Some("Vulkan device lost"),
+            "vship_missing_result" => Some("did not produce readable"),
+            "vship_bad_result" => Some("invalid FFVship"),
+            "vship_truncated" => Some("scored 2 frames, expected 3"),
             _ => None,
         };
         if let Some(message) = expected_error {
@@ -1809,13 +1220,16 @@ printf '%s\n3-norm: 0.5\n' "$score"
             assert!(error.contains(message), "{scenario}: {error}");
         } else {
             let expected = match scenario {
-                "vmaf_success" => 94.5,
-                "cvvdp_success" => 8.75,
-                // The mock returns frame distances 1, 2 and 3.
+                "vmaf_success" | "reference_color_ignored_by_vmaf" => 94.5,
+                // Cumulative 6, 7, 8: the last frame is the clip score.
+                "cvvdp_success" => 8.0,
+                // Per-frame INF-norm distances 1, 2 and 3.
                 "butter_success" => 2.0,
+                // Per-frame scores 79, 80 and 81; a stale result is ignored.
+                "ssimulacra2_success" | "vship_gpu" | "vship_hevc" => 80.0,
                 _ => panic!("unknown scenario: {scenario}"),
             };
-            assert_eq!(result.unwrap(), expected);
+            assert_eq!(result.unwrap(), expected, "{scenario}");
         }
     }
 
@@ -1826,183 +1240,23 @@ printf '%s\n3-norm: 0.5\n' "$score"
         std::env::temp_dir().join(format!("sav1n-{name}-{}-{variant}", std::process::id()))
     }
 
-    #[tokio::test]
-    #[ignore = "requires real FFmpeg and ffprobe with FFV1 and lavfi"]
-    async fn real_lossless_retime_smoke() {
-        lossless_retime_smoke().await;
-    }
-
-    async fn lossless_retime_smoke() {
-        let dir = smoke_dir("retime-smoke");
-        tokio::fs::create_dir(&dir).await.unwrap();
-        let source = dir.join("source.mkv");
-        let output = dir.join("retimed.mkv");
-        let mut command = Command::new("ffmpeg");
-        captured(&mut command)
-            .args([
-                "-v",
-                "error",
-                "-nostdin",
-                "-f",
-                "lavfi",
-                "-i",
-                "testsrc2=size=64x48:rate=25",
-                "-frames:v",
-                "3",
-                "-c:v",
-                "ffv1",
-                "-threads",
-                "1",
-            ])
-            .arg(&source);
-        run(command, "generate FFV1 fixture").await.unwrap();
-        let source_info = probe(source.to_str().unwrap(), Count::Decoded)
-            .await
-            .unwrap();
-        let mut reference = info();
-        reference.fps = 24000.0 / 1001.0;
-        let outcome = run(
-            comparison_command(source.to_str().unwrap(), &output, &source_info, &reference),
-            "retime FFV1",
-        )
-        .await;
-        if outcome.is_ok() {
-            let retimed = probe(output.to_str().unwrap(), Count::Packets)
-                .await
-                .unwrap();
-            validate_pair(&source_info, &retimed).unwrap();
-            assert!((retimed.fps - reference.fps).abs() < 1e-6);
-            let mut hashes = Vec::new();
-            for path in [&source, &output] {
-                let mut command = Command::new("ffmpeg");
-                captured(&mut command)
-                    .args(["-v", "error", "-nostdin", "-i"])
-                    .arg(path)
-                    .args(["-map", "0:v:0", "-f", "framemd5", "-"]);
-                let data = run(command, "hash decoded frames").await.unwrap();
-                hashes.push(
-                    String::from_utf8(data.stdout)
-                        .unwrap()
-                        .lines()
-                        .filter(|l| !l.starts_with('#'))
-                        .map(|l| l.rsplit(',').next().unwrap().trim().to_owned())
-                        .collect::<Vec<_>>(),
-                );
-            }
-            assert_eq!(hashes[0].len(), 3);
-            assert_eq!(hashes[0], hashes[1]);
-        }
-        tokio::fs::remove_dir_all(&dir).await.unwrap();
-        outcome.unwrap();
-    }
-
-    #[test]
-    fn cvvdp_current_lowercase_csv_header() {
-        assert_eq!(
-            parse_cvvdp_csv("test, reference, cvvdp\ntest.hevc, ref.mkv, 8.7654321\n").unwrap(),
-            8.7654321
-        );
-    }
-
-    fn png_fixture(depth: u8) -> Vec<u8> {
-        let mut bytes = b"\x89PNG\r\n\x1a\n".to_vec();
-        bytes.extend_from_slice(&13u32.to_be_bytes());
-        bytes.extend_from_slice(b"IHDR");
-        bytes.extend_from_slice(&64u32.to_be_bytes());
-        bytes.extend_from_slice(&48u32.to_be_bytes());
-        bytes.extend_from_slice(&[depth, 2, 0, 0, 0]);
-        // The stream splitter leaves CRC validation/decoding to libjxl.
-        bytes.extend_from_slice(&[0; 4]);
-        bytes.extend_from_slice(&0u32.to_be_bytes());
-        bytes.extend_from_slice(b"IEND");
-        bytes.extend_from_slice(&[0; 4]);
-        bytes
-    }
-
-    #[tokio::test]
-    async fn png_stream_reads_one_frame_at_a_time_and_requires_rgb16() {
-        let png = png_fixture(16);
-        let pair = [png.clone(), png.clone()].concat();
-        let mut stream = pair.as_slice();
-        assert_eq!(read_png(&mut stream, &info()).await.unwrap().unwrap(), png);
-        assert_eq!(read_png(&mut stream, &info()).await.unwrap().unwrap(), png);
-        assert!(read_png(&mut stream, &info()).await.unwrap().is_none());
-        assert!(read_png(&mut png_fixture(8).as_slice(), &info())
-            .await
-            .is_err());
-        let mut wrong_dimensions = info();
-        wrong_dimensions.width = 32;
-        assert!(read_png(&mut png.as_slice(), &wrong_dimensions)
-            .await
-            .is_err());
-        let mut oversized = b"\x89PNG\r\n\x1a\n".to_vec();
-        oversized.extend_from_slice(&u32::MAX.to_be_bytes());
-        oversized.extend_from_slice(b"IDAT");
-        assert!(read_png(&mut oversized.as_slice(), &info()).await.is_err());
-    }
-
-    #[tokio::test]
-    async fn png_stream_rejects_truncation_and_invalid_signature() {
-        assert!(read_png(&mut b"".as_slice(), &info())
-            .await
-            .unwrap()
-            .is_none());
-        for bytes in [b"oops".as_slice(), b"not png!", b"\x89PNG\r\n\x1a\n\0"] {
-            assert!(read_png(&mut &bytes[..], &info()).await.is_err());
-        }
-    }
-
-    #[tokio::test]
-    async fn frame_pairs_must_end_together() {
-        let png = png_fixture(16);
-        let two = [png.clone(), png.clone()].concat();
-        let (mut reference, mut distorted) = (two.as_slice(), png.as_slice());
-        let first = read_pair(&mut reference, &mut distorted, &info()).await;
-        assert_eq!(first.unwrap().unwrap(), (png.clone(), png.clone()));
-        assert!(read_pair(&mut reference, &mut distorted, &info())
-            .await
-            .unwrap_err()
-            .contains("different frame counts"));
-        let (mut reference, mut distorted) = (b"".as_slice(), b"".as_slice());
-        assert!(read_pair(&mut reference, &mut distorted, &info())
-            .await
-            .unwrap()
-            .is_none());
-    }
-
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn subprocess_failure_is_not_a_score() {
-        let mut command = Command::new("sh");
-        captured(&mut command).args(["-c", "echo actionable-error >&2; exit 7"]);
-        let error = run(command, "test metric").await.unwrap_err();
-        assert!(error.contains("actionable-error"));
-        assert!(error.contains('7'));
-        assert!(run(
-            Command::new("sav1n-nonexistent-metric-test"),
-            "missing metric"
-        )
-        .await
-        .unwrap_err()
-        .contains("PATH"));
-    }
-
-    /// Run e.g. `cargo test real_vmaf_smoke -- --ignored --nocapture`.
+    /// Run e.g. `cargo test real_ssimulacra2_smoke -- --ignored --nocapture`.
     async fn real_metric_smoke(kind: MetricKind) {
         let dir = smoke_dir(&format!("metric-smoke-{}", kind.name()));
         tokio::fs::create_dir(&dir).await.unwrap();
         let reference = dir.join("ref.mkv");
         let degraded = dir.join("degraded.mkv");
         let short = dir.join("short.mkv");
-        // 64x64 exceeds VMAF's minimum; 8 frames exercise temporal behavior.
+        // 128x128 exceeds VMAF's minimum and leaves SSIMULACRA2 several scales;
+        // 8 frames exercise CVVDP's temporal behavior.
         for (path, frames, filter) in [
-            (&reference, "8", "testsrc2=size=64x64:rate=24000/1001"),
+            (&reference, "8", "testsrc2=size=128x128:rate=24000/1001"),
             (
                 &degraded,
                 "8",
-                "testsrc2=size=64x64:rate=24000/1001,boxblur=5:2",
+                "testsrc2=size=128x128:rate=24000/1001,boxblur=5:2",
             ),
-            (&short, "7", "testsrc2=size=64x64:rate=24000/1001"),
+            (&short, "7", "testsrc2=size=128x128:rate=24000/1001"),
         ] {
             let mut command = Command::new("ffmpeg");
             captured(&mut command)
@@ -2016,6 +1270,8 @@ printf '%s\n3-norm: 0.5\n' "$score"
                     filter,
                     "-frames:v",
                     frames,
+                    "-pix_fmt",
+                    "yuv420p",
                     "-c:v",
                     "ffv1",
                     "-threads",
@@ -2039,7 +1295,7 @@ printf '%s\n3-norm: 0.5\n' "$score"
         let degraded_dir = dir.join("degraded");
         let short_dir = dir.join("short");
         let c = config(kind);
-        let prepared = c.prepare_reference(reference, &dir.join("scene")).await;
+        let prepared = c.prepare_reference(reference).await;
         let (identical, different, mismatch) = match &prepared {
             Ok(prepared) => tokio::join!(
                 c.evaluate(prepared, reference, &same_dir),
@@ -2067,14 +1323,20 @@ printf '%s\n3-norm: 0.5\n' "$score"
     }
 
     #[tokio::test]
-    #[ignore = "requires official cvvdp, Python dependencies, FFmpeg and ffprobe"]
+    #[ignore = "requires FFVship (Vship), a Vulkan-capable GPU, FFmpeg and ffprobe"]
     async fn real_cvvdp_smoke() {
         real_metric_smoke(MetricKind::Cvvdp).await;
     }
 
     #[tokio::test]
-    #[ignore = "requires libjxl butteraugli_main and FFmpeg with zscale and PNG"]
+    #[ignore = "requires FFVship (Vship), a Vulkan-capable GPU, FFmpeg and ffprobe"]
     async fn real_butteraugli_smoke() {
         real_metric_smoke(MetricKind::Butteraugli).await;
+    }
+
+    #[tokio::test]
+    #[ignore = "requires FFVship (Vship), a Vulkan-capable GPU, FFmpeg and ffprobe"]
+    async fn real_ssimulacra2_smoke() {
+        real_metric_smoke(MetricKind::Ssimulacra2).await;
     }
 }

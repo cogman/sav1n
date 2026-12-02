@@ -139,12 +139,42 @@ async fn wait_for_signal() -> (&'static str, i32) {
 }
 
 async fn shut_down(name: &str, exit_code: i32) -> ! {
-    {
-        let _guard = TEMP_DIRS.lock().unwrap();
-        SHUTTING_DOWN.store(true, Ordering::SeqCst);
+    if !begin_shutdown() {
+        eprintln!("Received {name}, still stopping encoders and cleaning up temporary files");
+        wait_for_exit().await
     }
     eprintln!("Received {name}, stopping encoders and cleaning up temporary files");
+    stop_and_exit(exit_code).await
+}
 
+/// Exit after a fatal error, stopping child processes and removing temporary
+/// folders as for a signal. Later panics from the tasks being torn down are
+/// not printed, so the original error stays the last one reported.
+pub async fn fail(exit_code: i32) -> ! {
+    if !begin_shutdown() {
+        wait_for_exit().await
+    }
+    eprintln!("Stopping encoders and cleaning up temporary files");
+    stop_and_exit(exit_code).await
+}
+
+/// Mark the program as shutting down. Only the first caller gets true; it
+/// alone cleans up and picks the exit code.
+fn begin_shutdown() -> bool {
+    // Holding the lock keeps track_temp_dir from adding a folder after the
+    // flag is set.
+    let _guard = TEMP_DIRS.lock().unwrap();
+    !SHUTTING_DOWN.swap(true, Ordering::SeqCst)
+}
+
+/// Wait while another caller finishes cleaning up; it ends the process.
+async fn wait_for_exit() -> ! {
+    loop {
+        std::future::pending::<()>().await;
+    }
+}
+
+async fn stop_and_exit(exit_code: i32) -> ! {
     terminate_children().await;
     remove_temp_dirs().await;
 

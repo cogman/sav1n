@@ -1,6 +1,11 @@
 use crate::encoder::{Encoder, EncoderOptions};
 use tokio::process::Command;
 
+/// Filter keyframes without hiding them behind overlay frames. Aomenc marks
+/// mode 2 experimental and warns that it may break random access. Both passes
+/// must use the same setting.
+const KEYFRAME_FILTERING: &str = "--enable-keyframe-filtering=1";
+
 pub struct Av1Encoder {}
 
 unsafe impl Send for Av1Encoder {}
@@ -21,7 +26,7 @@ impl Encoder for Av1Encoder {
             .arg("--enable-fwd-kf=1")
             .arg("--aq-mode=1")
             .arg("--enable-qm=1")
-            .arg("--enable-keyframe-filtering=2")
+            .arg(KEYFRAME_FILTERING)
             .arg("--deltaq-mode=0")
             .arg(format!("--threads={}", options.threads))
             .arg(format!("--fpf={}", options.log_file))
@@ -45,7 +50,7 @@ impl Encoder for Av1Encoder {
             .arg("--enable-fwd-kf=1")
             .arg("--aq-mode=1")
             .arg("--enable-qm=1")
-            .arg("--enable-keyframe-filtering=2")
+            .arg(KEYFRAME_FILTERING)
             .arg("--deltaq-mode=0")
             .arg("--kf-max-dist=250")
             .arg("--arnr-strength=0")
@@ -66,5 +71,42 @@ impl Encoder for Av1Encoder {
 
     fn max_cq(&self) -> u32 {
         60
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn args(command: &Command) -> Vec<String> {
+        command
+            .as_std()
+            .get_args()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect()
+    }
+
+    #[test]
+    fn both_passes_keep_keyframes_shown() {
+        let options = || EncoderOptions {
+            cq: 30,
+            cpu_used: 4,
+            threads: 2,
+            log_file: "scene.log",
+            output: "out.ivf",
+            input: "-",
+        };
+        let encoder = Av1Encoder {};
+        for command in [
+            encoder.first_pass(options()).unwrap(),
+            encoder.second_pass(options()),
+        ] {
+            let args = args(&command);
+            let filtering: Vec<_> = args
+                .iter()
+                .filter(|arg| arg.starts_with("--enable-keyframe-filtering"))
+                .collect();
+            assert_eq!(filtering, ["--enable-keyframe-filtering=1"]);
+        }
     }
 }
