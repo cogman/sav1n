@@ -29,6 +29,7 @@ pub struct VideoHeader {
 }
 
 impl VideoHeader {
+    #[cfg(test)]
     pub fn new() -> Self {
         VideoHeader {
             width: 240,
@@ -56,7 +57,7 @@ impl VideoHeader {
     }
 
     pub async fn write(&self, writer: &mut (impl AsyncWriteExt + Unpin)) -> io::Result<()> {
-        return writer.write_all(self.as_bytes.as_slice()).await;
+        writer.write_all(self.as_bytes.as_slice()).await
     }
 
     pub async fn read(reader: &mut (impl AsyncBufReadExt + Unpin)) -> io::Result<VideoHeader> {

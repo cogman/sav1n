@@ -24,7 +24,6 @@ impl FramePool {
             .unwrap_or_else(|| vec![0; data_len].into_boxed_slice());
         Frame {
             num,
-            data_len,
             data,
             pool: Some(self.clone()),
         }
@@ -34,7 +33,6 @@ impl FramePool {
 #[derive(Clone)]
 pub struct Frame {
     pub num: u64,
-    pub data_len: usize,
     pub data: Box<[u8]>,
     pool: Option<Arc<FramePool>>,
 }
@@ -51,11 +49,11 @@ impl Drop for Frame {
     }
 }
 
-impl<'a> Frame {
+impl Frame {
+    #[cfg(test)]
     pub fn new(data_len: usize, num: u64) -> Self {
         Frame {
             num,
-            data_len,
             data: vec![0; data_len].into_boxed_slice(),
             pool: None,
         }

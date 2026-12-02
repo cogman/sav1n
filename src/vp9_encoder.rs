@@ -22,7 +22,7 @@ impl Encoder for Vp9Encoder {
             .arg("-o")
             .arg("/dev/null")
             .arg(options.input);
-        return Some(c);
+        Some(c)
     }
 
     fn second_pass(&self, options: EncoderOptions) -> Command {
@@ -49,7 +49,7 @@ impl Encoder for Vp9Encoder {
             .arg("-o")
             .arg(options.output)
             .arg(options.input);
-        return c;
+        c
     }
 
     fn container_format(&self) -> &'static str {

@@ -201,6 +201,7 @@ async fn finish_vspipe(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn compress_file(
     cpu_used: u32,
     trial_cpu_used: u32,
@@ -447,6 +448,7 @@ fn audio_encode_command(input: &str, streams: &[Value], tmp_folder: &str) -> Com
     audio_encode
 }
 
+#[allow(clippy::too_many_arguments)]
 fn process(
     mut stats_rx: mpsc::Receiver<FrameStats>,
     scene_buffer: Arc<FrameBuffer>,
@@ -652,6 +654,7 @@ impl EncodingProcess {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn compress_scene(
     scene_number: u32,
     scene_file: SceneFile,
@@ -894,6 +897,7 @@ async fn prepare_reference(
 
 /// Encode once, then let the selected metric prepare and compare its inputs.
 /// Each probe owns its directory, including the two probes run concurrently.
+#[allow(clippy::too_many_arguments)]
 async fn evaluate_trial(
     scene_number: u32,
     cq: u32,

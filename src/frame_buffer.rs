@@ -1,6 +1,5 @@
 use crate::frame::{Frame, FramePool, Status};
 use crate::video_header::VideoHeader;
-use std::alloc::Layout;
 use std::collections::VecDeque;
 use std::pin::pin;
 use std::sync::{Arc, Mutex};
@@ -23,26 +22,18 @@ pub struct FrameBufferData {
 }
 
 pub struct FrameBuffer {
-    video_header: VideoHeader,
     // Never held across an await, so a std mutex is cheaper than an async lock.
     data: Mutex<FrameBufferData>,
-    frame_layout: Layout,
     frame_size: usize,
-    frames_len: usize,
     wait_for_frame: Notify,
-    // Semaphore that limits the number of stored frames to `frames_len`.
+    // Semaphore that limits the number of stored frames.
     semaphore: Arc<Semaphore>,
     pool: Arc<FramePool>,
 }
 
-impl<'a> FrameBuffer {
+impl FrameBuffer {
     pub fn new(frames: usize, video_header: VideoHeader) -> Self {
-        let frame_header = Layout::new::<Frame>();
         let frame_size = video_header.calc_frame_size();
-        let frame_layout = frame_header
-            .extend(Layout::array::<u8>(frame_size).expect("Overflow"))
-            .expect("Overflow")
-            .0;
 
         let buffer = FrameBufferData {
             finished: false,
@@ -50,20 +41,16 @@ impl<'a> FrameBuffer {
             frames: VecDeque::new(),
         };
 
-        let frame_buffer = FrameBuffer {
+        FrameBuffer {
             data: Mutex::new(buffer),
-            video_header,
-            frames_len: frames,
             frame_size,
-            frame_layout,
             wait_for_frame: Notify::new(),
             semaphore: Arc::new(Semaphore::new(frames)),
             pool: Arc::new(FramePool::default()),
-        };
-
-        frame_buffer
+        }
     }
 
+    #[cfg(test)]
     pub async fn add_frame(&self, frame: Frame) {
         // Acquire a permit before taking the lock. This will block if the buffer is full.
         let permit = self.semaphore.clone().acquire_owned().await.unwrap();
@@ -140,6 +127,7 @@ impl<'a> FrameBuffer {
             .map(|entry| entry.frame)
     }
 
+    #[cfg(test)]
     pub async fn size(&self) -> usize {
         self.data.lock().unwrap().frames.len()
     }
@@ -153,9 +141,8 @@ mod tests {
     use crate::frame::{Frame, Status};
     use crate::frame_buffer::FrameBuffer;
     use crate::video_header::{ColorSpaceType, VideoHeader};
-    use std::io::{stdout, Cursor};
+    use std::io::Cursor;
     use std::sync::Arc;
-    use tokio::sync::Mutex;
     use tokio::time::Duration;
 
     #[test]
@@ -165,14 +152,14 @@ mod tests {
 
     #[tokio::test]
     async fn add_test() {
-        let mut buffer = FrameBuffer::new(10, VideoHeader::new());
+        let buffer = FrameBuffer::new(10, VideoHeader::new());
         buffer.add_frame(Frame::new(10, 0)).await;
         assert_eq!(buffer.size().await, 1)
     }
 
     #[tokio::test]
     async fn add_full_test() {
-        let mut buffer = FrameBuffer::new(2, VideoHeader::new());
+        let buffer = FrameBuffer::new(2, VideoHeader::new());
         let frame = Frame::new(10, 1);
         buffer.add_frame(frame.clone()).await;
         assert_eq!(buffer.size().await, 1);
@@ -182,7 +169,7 @@ mod tests {
 
     #[tokio::test]
     async fn pop_test() {
-        let mut buffer = FrameBuffer::new(1, VideoHeader::new());
+        let buffer = FrameBuffer::new(1, VideoHeader::new());
         let mut stored_frame = Frame::new(10, 1);
         stored_frame.data[9] = 42;
         buffer.add_frame(stored_frame).await;
@@ -196,27 +183,27 @@ mod tests {
 
     #[tokio::test]
     async fn double_pop_test() {
-        let mut buffer = FrameBuffer::new(2, VideoHeader::new());
+        let buffer = FrameBuffer::new(2, VideoHeader::new());
         buffer.add_frame(Frame::new(10, 1)).await;
         buffer.add_frame(Frame::new(10, 2)).await;
         let frame_option = buffer.pop().await;
         assert!(frame_option.is_some());
         let frame = frame_option.unwrap();
         assert_eq!(frame.num, 1);
-        assert_eq!(frame.data_len, 10);
+        assert_eq!(frame.data().len(), 10);
         assert_eq!(buffer.size().await, 1);
 
         let frame_option = buffer.pop().await;
         assert!(frame_option.is_some());
         let frame = frame_option.unwrap();
         assert_eq!(frame.num, 2);
-        assert_eq!(frame.data_len, 10);
+        assert_eq!(frame.data().len(), 10);
         assert_eq!(buffer.size().await, 0);
     }
 
     #[tokio::test]
     async fn specific_frame_test_present() {
-        let mut buffer = FrameBuffer::new(2, VideoHeader::new());
+        let buffer = FrameBuffer::new(2, VideoHeader::new());
         buffer.add_frame(Frame::new(10, 0)).await;
         let frame = buffer.get_frame(0).await.unwrap();
         assert_eq!(frame.num, 0)
@@ -231,16 +218,16 @@ mod tests {
             return clone1.get_frame(0).await.unwrap();
         });
         let clone2 = buffer.clone();
-        let _ = tokio::spawn(async move {
+        tokio::spawn(async move {
             tokio::time::sleep(Duration::from_millis(100)).await;
-            let _ = clone2.add_frame(Frame::new(10, 0)).await;
+            clone2.add_frame(Frame::new(10, 0)).await;
         });
         assert_eq!(frame.await.unwrap().num, 0)
     }
 
     #[tokio::test]
     async fn specific_frame_test_take_end() {
-        let mut buffer = FrameBuffer::new(2, VideoHeader::new());
+        let buffer = FrameBuffer::new(2, VideoHeader::new());
         buffer.add_frame(Frame::new(10, 0)).await;
         buffer.add_frame(Frame::new(10, 1)).await;
         let frame = buffer.get_frame(1).await.unwrap();
@@ -249,7 +236,7 @@ mod tests {
 
     #[tokio::test]
     async fn read_two_frames() {
-        let mut buffer = FrameBuffer::new(
+        let buffer = FrameBuffer::new(
             2,
             VideoHeader {
                 width: 2,

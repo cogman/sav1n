@@ -42,6 +42,7 @@ pub mod aom {
 
     #[repr(C)]
     #[derive(Copy, Clone)]
+    #[allow(non_snake_case)]
     pub struct AomFirstpass {
         /*
          * Frame number in display order, if stats are for a single frame.
