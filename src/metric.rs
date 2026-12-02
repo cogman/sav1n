@@ -1,4 +1,5 @@
 //! Native-unit quality metrics. All inputs are compared by decoded frame index.
+//! See `docs/explanation/quality-metrics.md` for user-facing behavior.
 //!
 //! VMAF runs through FFmpeg's libvmaf. CVVDP, Butteraugli and SSIMULACRA2 run
 //! on the GPU through FFVship, the command-line front end of Vship
@@ -16,7 +17,8 @@
 //! - CVVDP is temporal: FFVship reports a cumulative score per frame and the
 //!   final entry is the whole-clip JOD.
 //! - Butteraugli is the arithmetic mean of per-frame max-norm (INF-norm)
-//!   distances, the same per-frame value libjxl's butteraugli_main reports.
+//!   distances. This is the same norm as libjxl's butteraugli_main, but the
+//!   backend's values differ.
 //! - SSIMULACRA2 is the arithmetic mean of per-frame scores.
 //!
 //! Encoders are not given the reference's color tags. FFVship interprets
@@ -86,9 +88,9 @@ pub struct PreparedReference {
     info: VideoInfo,
 }
 
-/// Concurrent GPU frames per FFVship process. Several trials run at once (one
-/// per encoder), so keep each process's VRAM use modest. FFVship forces 1 for
-/// CVVDP, whose temporal model needs frames in order.
+/// Requested concurrent GPU frames per FFVship process. Several trials can
+/// run at once, so keep each process's VRAM use modest. FFVship may override
+/// this for CVVDP, whose temporal model needs frames in order.
 const VSHIP_GPU_THREADS: &str = "2";
 
 impl MetricConfig {

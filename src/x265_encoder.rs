@@ -106,10 +106,26 @@ mod tests {
 
     #[test]
     fn maps_cpu_used_to_x265_presets() {
-        assert_eq!(preset(0), "veryslow");
-        assert_eq!(preset(3), "medium");
-        assert_eq!(preset(6), "veryfast");
+        let reference = include_str!("../docs/reference/cli.md");
+        for (speed, expected) in [
+            "veryslow",
+            "slower",
+            "slow",
+            "medium",
+            "fast",
+            "faster",
+            "veryfast",
+            "superfast",
+            "ultrafast",
+        ]
+        .iter()
+        .enumerate()
+        {
+            assert_eq!(preset(speed as u32), *expected);
+            assert!(reference.contains(&format!("| {speed} | `{expected}` |")));
+        }
         assert_eq!(preset(9), "ultrafast");
         assert_eq!(preset(100), "ultrafast");
+        assert!(reference.contains("| 9 and above | `ultrafast` |"));
     }
 }

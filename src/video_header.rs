@@ -45,13 +45,13 @@ impl VideoHeader {
         let ctype = self.color_space_type.as_ref().unwrap_or(&C420p10);
         let pixels: usize = (self.width * self.height) as usize;
         match ctype {
-            ColorSpaceType::C410 => (pixels * 5) / 4, // 10 bits?
-            ColorSpaceType::C411 => (pixels * 3) / 2, // 12 bits
-            ColorSpaceType::C420p10 => pixels * 3,    // 10 bits
-            ColorSpaceType::C420 => (pixels * 3) / 2, // 10 bits
-            ColorSpaceType::C422 => pixels * 2,       // 16 bits
-            ColorSpaceType::C440 => pixels * 2,       // 16 bits?
-            ColorSpaceType::C444 => pixels * 3,       // 24 bits
+            ColorSpaceType::C410 => (pixels * 5) / 4,
+            ColorSpaceType::C411 => (pixels * 3) / 2, // 12 stored bits per pixel
+            ColorSpaceType::C420p10 => pixels * 3,    // 10-bit samples in 16-bit words
+            ColorSpaceType::C420 => (pixels * 3) / 2, // 12 stored bits per pixel
+            ColorSpaceType::C422 => pixels * 2,       // 16 stored bits per pixel
+            ColorSpaceType::C440 => pixels * 2,       // 16 stored bits per pixel
+            ColorSpaceType::C444 => pixels * 3,       // 24 stored bits per pixel
         }
     }
 
@@ -128,7 +128,7 @@ impl VideoHeader {
                         ))
                     }
                 },
-                b'X' => {} // This is a comment parameter, not supported,
+                b'X' => {} // Preserve extension parameters in the original header.
                 _ => {
                     return Err(Error::new(
                         ErrorKind::InvalidData,
@@ -155,6 +155,28 @@ impl VideoHeader {
 mod tests {
     use crate::video_header::{ColorSpaceType, VideoHeader};
     use std::io::Cursor;
+
+    #[tokio::test]
+    async fn documented_colorspaces_and_default_frame_size() {
+        let reference = include_str!("../docs/reference/cli.md");
+        for (tag, expected_size) in [
+            ("411", 24),
+            ("420", 24),
+            ("420p10", 48),
+            ("422", 32),
+            ("440", 32),
+            ("444", 48),
+        ] {
+            assert!(reference.contains(&format!("`C{tag}`")));
+            let input = format!("YUV4MPEG2 W4 H4 F25:1 C{tag}\n");
+            let header = VideoHeader::read(&mut Cursor::new(input)).await.unwrap();
+            assert_eq!(header.calc_frame_size(), expected_size);
+        }
+        let header = VideoHeader::read(&mut Cursor::new("YUV4MPEG2 W4 H4 F25:1\n"))
+            .await
+            .unwrap();
+        assert_eq!(header.calc_frame_size(), 48);
+    }
 
     #[tokio::test]
     async fn test_read() {

@@ -93,8 +93,26 @@ unsafe impl Sync for Frame {}
 
 #[cfg(test)]
 mod tests {
-    use crate::frame::FramePool;
+    use crate::frame::{Frame, FramePool, Status};
+    use std::io::Cursor;
     use std::sync::Arc;
+
+    #[tokio::test]
+    async fn reads_untagged_y4m_frame() {
+        let mut frame = Frame::new(2, 0);
+        let mut input = Cursor::new(b"FRAME\nxy".to_vec());
+        assert_eq!(frame.read(1, &mut input).await.unwrap(), Status::Processing);
+        assert_eq!(frame.data(), b"xy");
+        assert_eq!(frame.read(2, &mut input).await.unwrap(), Status::Completed);
+    }
+
+    #[tokio::test]
+    #[should_panic]
+    async fn rejects_tagged_y4m_frame() {
+        let mut frame = Frame::new(2, 0);
+        let mut input = Cursor::new(b"FRAME tag\nxy".to_vec());
+        let _ = frame.read(0, &mut input).await;
+    }
 
     #[test]
     fn pool_reuses_dropped_buffer() {

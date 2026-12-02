@@ -42,6 +42,7 @@ jobs:
     - name: Run tests
       run: |
         cargo test --verbose --no-run
+        cargo test --verbose --test documentation
         bash run_code_coverage.sh
     - name: Upload coverage
       if: github.event_name == 'push' && github.ref == 'refs/heads/main'

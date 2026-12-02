@@ -37,6 +37,7 @@ RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
     --mount=type=cache,target=/var/lib/apt,sharing=locked \
     apt-get update && apt-get install -y make fd-find
 COPY src/ src/
+COPY docs/ docs/
 COPY Cargo.toml .
 COPY Cargo.lock .
 ENV RUSTFLAGS "-Zsanitizer=address"

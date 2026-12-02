@@ -1,5 +1,6 @@
 //! Searches an integer CQ/CRF domain for the value that reaches a target
-//! quality score.
+//! quality score. See `docs/explanation/quality-metrics.md` for how Sav1n
+//! configures and interprets this search.
 //!
 //! The evaluator is assumed to be non-increasing: raising `cq` never raises
 //! the score. The search keeps a bracket between the highest acceptable value
