@@ -15,7 +15,8 @@ Run `sav1n --help` for the built-in help. Input arguments can be file paths or g
 | `-t`, `--target` | Finite number; default `95` for VMAF; required for other metrics | Target in native metric units. `--vmaf_target` is an alias. |
 | `--tolerance` | Finite nonnegative number; default `0.5` for VMAF and SSIMULACRA2, `0.05` for CVVDP and Butteraugli | Acceptable distance from the target. `0` resolves the CQ bracket within the evaluation budget. |
 | `--cvvdp-display` | Default `standard_fhd` | CVVDP display model. Examples include `standard_4k`, `standard_fhd`, `standard_hdr_pq`, `standard_hdr_hlg`, `standard_hdr_dark`, and `standard_hdr_linear_zoom`. |
-| `--metric-gpu` | Nonnegative Vulkan device index; default `0` | Vship device for CVVDP, Butteraugli, and SSIMULACRA2. `--cvvdp-device` is an alias; `cpu` is not accepted. |
+| `--metric-backend` | `vulkan` (default), `cuda`, `hip` | Vship backend for CVVDP, Butteraugli, and SSIMULACRA2. CUDA requires an NVIDIA GPU; HIP requires an AMD GPU; Vulkan supports NVIDIA, AMD, and Intel GPUs with a suitable driver. |
+| `--metric-gpu` | Nonnegative GPU index; default `0` | Device index within the selected Vship backend. `--cvvdp-device` is an alias; `cpu` is not accepted. |
 | `-c`, `--cpu_used` | Nonnegative integer; default `0` | Final encoder speed. |
 | `--trial-cpu-used` | Nonnegative integer; default `3` | Trial encoder speed. `--vmaf_cpu_used` is an alias. |
 | `-o`, `--codec` | `vpx` (default), `av1`, `x265` | Video codec: VP9, AV1, or HEVC. |
@@ -45,6 +46,6 @@ Sav1n requests 10-bit output for all three codecs; x265 produces 10-bit HEVC. Fo
 
 ## Requirements
 
-The Docker image provides Sav1n and its external tools. A local installation needs `nice`, `ffprobe`, `ffmpeg`, `mkvmerge`, `aomenc`, `vspipe`, and the selected encoder (`vpxenc`, `aomenc`, or `x265`) on `PATH`, as well as the plugins used by the VapourSynth script. FFmpeg must support FFV1 and Opus. VMAF requires FFmpeg's `libvmaf` and `/usr/local/share/model/vmaf_v0.6.1.json`. CVVDP, Butteraugli, and SSIMULACRA2 require Vship's `FFVship` and a Vulkan device; see [GPU setup](../how-to/configure-encoding.md#use-gpu-metrics).
+The Docker image provides Sav1n and its external tools. A local installation needs `nice`, `ffprobe`, `ffmpeg`, `mkvmerge`, `aomenc`, `vspipe`, and the selected encoder (`vpxenc`, `aomenc`, or `x265`) on `PATH`, as well as the plugins used by the VapourSynth script. FFmpeg must support FFV1 and Opus. VMAF requires FFmpeg's `libvmaf` and `/usr/local/share/model/vmaf_v0.6.1.json`. CVVDP, Butteraugli, and SSIMULACRA2 require Vship: `FFVship` for Vulkan, `FFVship-cuda` for CUDA, or `FFVship-hip` for HIP, together with the matching GPU driver and runtime; see [GPU setup](../how-to/configure-encoding.md#use-gpu-metrics).
 
 Sav1n creates numbered temporary folders at fixed paths such as `/tmp/0` (it does not use `TMPDIR`) and needs space for lossless scenes, trial encodes, and metric artifacts. Existing folders with those names, including folders from another concurrent Sav1n process or a prior interrupted run, prevent creation. The processed reference and final scene have separate encoding passes. See [the pipeline](../explanation/pipeline.md) for details.

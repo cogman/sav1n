@@ -14,7 +14,7 @@ use crate::aom_firstpass::aom::AomFirstpass;
 use crate::frame::Frame;
 use crate::frame::Status::Processing;
 use crate::frame_buffer::FrameBuffer;
-use crate::metric::{MetricConfig, MetricKind, PreparedReference};
+use crate::metric::{MetricConfig, MetricKind, PreparedReference, VshipBackend};
 use crate::shutdown::TrackedChild;
 use crate::video_header::VideoHeader;
 use clap::{value_parser, Arg, ArgMatches, Command as ClapCommand};
@@ -1219,10 +1219,17 @@ fn cli() -> ClapCommand {
                 .default_value("standard_fhd"),
         )
         .arg(
+            Arg::new("metric_backend")
+                .long("metric-backend")
+                .help("Vship backend for CVVDP, Butteraugli and SSIMULACRA2")
+                .default_value("vulkan")
+                .value_parser(["vulkan", "cuda", "hip"]),
+        )
+        .arg(
             Arg::new("metric_gpu")
                 .long("metric-gpu")
                 .alias("cvvdp-device")
-                .help("Vulkan GPU index for CVVDP, Butteraugli and SSIMULACRA2 (see FFVship --list-gpu)")
+                .help("GPU index within the selected Vship backend (see FFVship, FFVship-cuda, or FFVship-hip --list-gpu)")
                 .default_value("0")
                 .value_parser(metric_gpu),
         )
@@ -1277,7 +1284,7 @@ fn nonnegative_score(value: &str) -> Result<f64, String> {
 
 fn metric_gpu(value: &str) -> Result<u32, String> {
     value.parse::<u32>().map_err(|_| {
-        "must be a nonnegative Vulkan device index (see FFVship --list-gpu; Mesa's llvmpipe device runs on the CPU)"
+        "must be a nonnegative GPU index within the selected Vship backend (see FFVship, FFVship-cuda, or FFVship-hip --list-gpu)"
             .into()
     })
 }
@@ -1290,12 +1297,23 @@ fn metric_options(options: &ArgMatches) -> MetricConfig {
         "ssimulacra2" => MetricKind::Ssimulacra2,
         _ => unreachable!("validated by clap"),
     };
+    let backend = match options
+        .get_one::<String>("metric_backend")
+        .unwrap()
+        .as_str()
+    {
+        "vulkan" => VshipBackend::Vulkan,
+        "cuda" => VshipBackend::Cuda,
+        "hip" => VshipBackend::Hip,
+        _ => unreachable!("validated by clap"),
+    };
     MetricConfig {
         kind,
         target: *options.get_one::<f64>("target").unwrap(),
         tolerance: *options.get_one::<f64>("tolerance").unwrap(),
         display: options.get_one::<String>("cvvdp_display").unwrap().clone(),
         gpu: *options.get_one::<u32>("metric_gpu").unwrap(),
+        backend,
     }
 }
 
@@ -1397,6 +1415,7 @@ mod tests {
             tolerance: 0.1,
             display: "standard_fhd".into(),
             gpu: 0,
+            backend: VshipBackend::Vulkan,
         });
         let reference = Arc::new(prepare_reference(0, &dir, &metric, 64).await);
         for encoder in [
@@ -1788,6 +1807,7 @@ printf '[[0, 0, 1], [0, 0, 2], [0, 0, 3]]' > "$json"
                 tolerance: 0.0,
                 display: "standard_fhd".into(),
                 gpu: 0,
+                backend: VshipBackend::Vulkan,
             })
         }
 
@@ -2370,6 +2390,26 @@ printf '[[0, 0, 1], [0, 0, 2], [0, 0, 3]]' > "$json"
         assert_eq!(config.tolerance, 0.5);
         assert_eq!(config.display, "standard_fhd");
         assert_eq!(config.gpu, 0);
+        assert_eq!(config.backend, VshipBackend::Vulkan);
+
+        for (backend_name, backend) in [
+            ("vulkan", VshipBackend::Vulkan),
+            ("cuda", VshipBackend::Cuda),
+            ("hip", VshipBackend::Hip),
+        ] {
+            let matches = cli()
+                .try_get_matches_from([
+                    "sav1n",
+                    "-i",
+                    "input.mkv",
+                    "-v",
+                    "script.vpy",
+                    "--metric-backend",
+                    backend_name,
+                ])
+                .unwrap();
+            assert_eq!(metric_options(&matches).backend, backend);
+        }
 
         for metric in ["cvvdp", "butteraugli", "ssimulacra2"] {
             let matches = cli()
@@ -2446,6 +2486,8 @@ printf '[[0, 0, 1], [0, 0, 2], [0, 0, 3]]' > "$json"
     fn cli_rejects_invalid_metric_values_and_devices() {
         for (flag, value) in [
             ("--metric", "unknown"),
+            ("--metric-backend", "rocm"),
+            ("--metric-backend", "CUDA"),
             ("--target", "not-a-number"),
             ("--target", "1e999"),
             ("--tolerance", "inf"),

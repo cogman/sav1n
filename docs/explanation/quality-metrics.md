@@ -17,9 +17,9 @@ Reference and trial dimensions and frame counts must match. Before scoring, Sav1
 | Metric | Backend | Interpretation | Default tolerance |
 | --- | --- | --- | --- |
 | VMAF | FFmpeg `libvmaf` (CPU) | Higher is better; the default target is 95. | `0.5` |
-| CVVDP | Vship `FFVship` (Vulkan) | Higher JOD is better; requires an explicit target. | `0.05` |
-| Butteraugli | Vship `FFVship` (Vulkan) | Lower distance is better; requires an explicit target. | `0.05` |
-| SSIMULACRA2 | Vship `FFVship` (Vulkan) | Higher is better, up to 100; requires an explicit target. | `0.5` |
+| CVVDP | Vship (`FFVship`, `FFVship-cuda`, or `FFVship-hip`) | Higher JOD is better; requires an explicit target. | `0.05` |
+| Butteraugli | Vship (`FFVship`, `FFVship-cuda`, or `FFVship-hip`) | Lower distance is better; requires an explicit target. | `0.05` |
+| SSIMULACRA2 | Vship (`FFVship`, `FFVship-cuda`, or `FFVship-hip`) | Higher is better, up to 100; requires an explicit target. | `0.5` |
 
 Targets for different metrics are not interchangeable. See the [configuration guide](../how-to/configure-encoding.md) for example targets and GPU setup.
 

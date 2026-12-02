@@ -2,7 +2,7 @@
 
 FROM debian:trixie-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0 AS runtime
 
-ENV LD_LIBRARY_PATH=$LD_LIBRARY_PATH:/usr/local/lib:/usr/local/lib/x86_64-linux-gnu/:/usr/local/lib/vapoursynth:/usr/local/lib/python3.13/dist-packages/vapoursynth
+ENV LD_LIBRARY_PATH="/usr/local/cuda/lib64:/opt/rocm/lib:/usr/local/lib:/usr/local/lib/x86_64-linux-gnu/:/usr/local/lib/vapoursynth:/usr/local/lib/python3.13/dist-packages/vapoursynth"
 
 # Trixie's Mesa predates recent GPUs (e.g. Intel Panther Lake, which it only
 # exposes behind INTEL_FORCE_PROBE), leaving Vship on llvmpipe. Install the
@@ -10,12 +10,23 @@ ENV LD_LIBRARY_PATH=$LD_LIBRARY_PATH:/usr/local/lib:/usr/local/lib/x86_64-linux-
 # that no layer keeps a second, superseded copy of Mesa.
 RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
     --mount=type=cache,target=/var/lib/apt,sharing=locked \
+    apt-get update && apt-get install -y ca-certificates gnupg wget && \
     echo "deb http://deb.debian.org/debian trixie-backports main" \
         > /etc/apt/sources.list.d/trixie-backports.list && \
+    wget -qO /tmp/cuda-keyring.deb \
+        https://developer.download.nvidia.com/compute/cuda/repos/debian13/x86_64/cuda-keyring_1.1-1_all.deb && \
+    dpkg -i /tmp/cuda-keyring.deb && \
+    mkdir -p /etc/apt/keyrings && \
+    wget -qO- https://repo.radeon.com/rocm/rocm.gpg.key | \
+        gpg --dearmor > /etc/apt/keyrings/rocm.gpg && \
+    echo "deb [signed-by=/etc/apt/keyrings/rocm.gpg] https://repo.radeon.com/rocm/apt/7.2.4 noble main" \
+        > /etc/apt/sources.list.d/rocm.list && \
+    printf '%s\n' 'Package: *' 'Pin: origin "repo.radeon.com"' 'Pin-Priority: 600' \
+        > /etc/apt/preferences.d/rocm-pin && \
     apt-get update && apt-get install -y \
     alien \
-    ca-certificates \
     clinfo \
+    cuda-cudart-13-5 \
     libass9 \
     libfftw3-bin \
     libgomp1 \
@@ -28,8 +39,10 @@ RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
     mkvtoolnix \
     ocl-icd-libopencl1 \
     python3 \
+    rocm-hip-runtime \
     xxhash && \
-    apt-get install -y -t trixie-backports mesa-vulkan-drivers
+    apt-get install -y -t trixie-backports mesa-vulkan-drivers && \
+    rm /tmp/cuda-keyring.deb
 
 FROM rust:slim-trixie@sha256:f6c4a35d21dbb3c89d7a8d056c193e94fc09037f2b58dd858b09c39a47dd02d7 AS rustbuild
 WORKDIR /sav1n
@@ -408,22 +421,59 @@ RUN autoreconf -fiv && \
     ./configure --enable-shared  && \
     make
 
-# Vship GPU metrics (CVVDP, Butteraugli, SSIMULACRA2) with the Vulkan backend,
-# which runs on NVIDIA, AMD and Intel GPUs. FFVship, its CLI, decodes through
-# the FFMS2/FFmpeg built above. The SPIR-V shaders ship prebuilt, so slangc is
-# not needed. Everything lands in /out for a single copy into the runtime image.
-FROM ffms2 AS vship
+# Vship GPU metrics (CVVDP, Butteraugli, SSIMULACRA2). FFVship decodes through
+# the FFMS2/FFmpeg built above. Each backend has an isolated library because
+# upstream uses the same libvship.so name for all three. Executables use RPATH
+# so the runtime LD_LIBRARY_PATH cannot select the default Vulkan library.
+FROM ffms2 AS vship-source
 ARG VSHIP_VERSION=5.1.2
 RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
     --mount=type=cache,target=/var/lib/apt,sharing=locked \
-    apt-get update && apt-get install -y clang libvulkan-dev
-RUN make -C /ffms2 install
-RUN git clone --depth=1 --branch "v${VSHIP_VERSION}" https://codeberg.org/Line-fr/Vship.git /vship
+    apt-get update && apt-get install -y patchelf && \
+    make -C /ffms2 install && \
+    git clone --depth=1 --branch "v${VSHIP_VERSION}" https://codeberg.org/Line-fr/Vship.git /vship
 WORKDIR /vship
-# libvship must be built first: FFVship links against it.
+
+# The SPIR-V shaders ship prebuilt, so slangc is not needed.
+FROM vship-source AS vship-vulkan
+RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
+    --mount=type=cache,target=/var/lib/apt,sharing=locked \
+    apt-get update && apt-get install -y clang libvulkan-dev
 RUN make build BACKEND=Vulkan CXX=clang++ && \
     make buildFFVSHIP BACKEND=Vulkan CXX=clang++ && \
     make install BACKEND=Vulkan PREFIX=/usr/local DESTDIR=/out && \
+    mkdir -p /out/usr/local/lib/vship/vulkan && \
+    mv /out/usr/local/lib/libvship.so /out/usr/local/lib/vship/vulkan/libvship.so && \
+    ln -s vship/vulkan/libvship.so /out/usr/local/lib/libvship.so && \
+    patchelf --force-rpath --set-rpath '$ORIGIN/../lib/vship/vulkan:/usr/local/lib' /out/usr/local/bin/FFVship && \
+    cp -a /usr/local/lib/libffms2.so* /out/usr/local/lib/
+
+FROM vship-source AS vship-cuda
+ENV PATH="/usr/local/cuda/bin:${PATH}"
+RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
+    --mount=type=cache,target=/var/lib/apt,sharing=locked \
+    apt-get update && apt-get install -y cuda-minimal-build-13-5
+RUN make build BACKEND=Cuda ARCH=all CXXFLAGS= && \
+    make buildFFVSHIP BACKEND=Cuda CXX=g++ CXXFLAGS=-march=x86-64-v3 && \
+    mkdir -p /out/usr/local/bin /out/usr/local/lib/vship/cuda && \
+    cp libvship.so /out/usr/local/lib/vship/cuda/ && \
+    cp FFVship /out/usr/local/bin/FFVship-cuda && \
+    patchelf --set-rpath /usr/local/cuda/lib64 /out/usr/local/lib/vship/cuda/libvship.so && \
+    patchelf --force-rpath --set-rpath '$ORIGIN/../lib/vship/cuda:/usr/local/lib:/usr/local/cuda/lib64' /out/usr/local/bin/FFVship-cuda && \
+    cp -a /usr/local/lib/libffms2.so* /out/usr/local/lib/
+
+FROM vship-source AS vship-hip
+ENV PATH="/opt/rocm/bin:${PATH}"
+RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
+    --mount=type=cache,target=/var/lib/apt,sharing=locked \
+    apt-get update && apt-get install -y hip-dev hipcc rocm-device-libs
+RUN make build BACKEND=HIP ARCH=all CXXFLAGS= && \
+    make buildFFVSHIP BACKEND=HIP CXX=g++ CXXFLAGS=-march=x86-64-v3 && \
+    mkdir -p /out/usr/local/bin /out/usr/local/lib/vship/hip && \
+    cp libvship.so /out/usr/local/lib/vship/hip/ && \
+    cp FFVship /out/usr/local/bin/FFVship-hip && \
+    patchelf --set-rpath /opt/rocm/lib /out/usr/local/lib/vship/hip/libvship.so && \
+    patchelf --force-rpath --set-rpath '$ORIGIN/../lib/vship/hip:/usr/local/lib:/opt/rocm/lib' /out/usr/local/bin/FFVship-hip && \
     cp -a /usr/local/lib/libffms2.so* /out/usr/local/lib/
 
 FROM ffmpeg AS lsmash
@@ -476,9 +526,11 @@ COPY --from=removegrain /removegrain/build/libremovegrain.so /usr/local/lib/vapo
 COPY --from=vivtc /vivtc/build/*.so /usr/local/lib/vapoursynth/
 
 COPY --from=rustbuild /sav1n/target/release/sav1n .
-# FFVship, libvship (also usable as the vship VapourSynth plugin) and the
-# versioned FFMS2 library FFVship links against.
-COPY --from=vship /out/usr/local/ /usr/local/
+# FFVship, all libvship backends and the versioned FFMS2 library. The default
+# libvship and VapourSynth plugin remain the Vulkan build.
+COPY --from=vship-vulkan /out/usr/local/ /usr/local/
+COPY --from=vship-cuda /out/usr/local/ /usr/local/
+COPY --from=vship-hip /out/usr/local/ /usr/local/
 
 # Put sav1n and the locally built tools ahead of distro binaries.
 ENV PATH="/sav1n:/usr/local/bin:${PATH}"
@@ -488,10 +540,14 @@ ENV XDG_CONFIG_HOME=/etc/xdg
 RUN x265 --version && \
     ffmpeg -hide_banner -encoders | grep -q libx265
 # Metric computation needs a GPU at run time; at build time only verify that
-# FFVship and libvship load and that libvship is the Vulkan build.
-RUN ldd /usr/local/bin/FFVship | grep -E 'lib(vship|ffms2|vulkan)' && \
-    ! ldd /usr/local/bin/FFVship | grep -q 'not found' && \
-    FFVship --version | tee /dev/stderr | grep -q '^Vulkan version$'
+# each executable loads its own backend and FFMS2.
+RUN for executable in FFVship FFVship-cuda FFVship-hip; do \
+        ldd "/usr/local/bin/$executable" | grep -E 'lib(vship|ffms2)' && \
+        ! ldd "/usr/local/bin/$executable" | grep -q 'not found' || exit 1; \
+    done && \
+    FFVship --version | tee /dev/stderr | grep -q '^Vulkan version$' && \
+    FFVship-cuda --version | tee /dev/stderr | grep -q '^Cuda version$' && \
+    FFVship-hip --version | tee /dev/stderr | grep -q '^HIP version$'
 RUN printf '%s\n' \
     '#!/bin/sh' \
     'exec python3 -m vapoursynth "$@"' \
@@ -501,8 +557,9 @@ RUN printf '%s\n' \
 RUN mkdir -p /etc/OpenCL/vendors && \
     echo "libnvidia-opencl.so.1" > /etc/OpenCL/vendors/nvidia.icd
 ENV NVIDIA_VISIBLE_DEVICES=all
-# Vulkan on NVIDIA needs the "graphics" capability so the container toolkit
-# injects the driver's Vulkan ICD. AMD/Intel use Mesa's ICDs via /dev/dri.
+# NVIDIA CUDA needs "compute"; Vulkan also needs "graphics" so the container
+# toolkit injects the driver's Vulkan ICD. AMD/Intel Vulkan uses Mesa via
+# /dev/dri, and AMD HIP additionally needs /dev/kfd.
 ENV NVIDIA_DRIVER_CAPABILITIES=compute,utility,graphics
 WORKDIR /video
 RUN (getent group "$GID" > /dev/null || groupadd --gid "$GID" sav1n) && \

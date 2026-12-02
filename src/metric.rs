@@ -72,6 +72,32 @@ impl MetricKind {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub enum VshipBackend {
+    #[default]
+    Vulkan,
+    Cuda,
+    Hip,
+}
+
+impl VshipBackend {
+    fn executable(self) -> &'static str {
+        match self {
+            Self::Vulkan => "FFVship",
+            Self::Cuda => "FFVship-cuda",
+            Self::Hip => "FFVship-hip",
+        }
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::Vulkan => "Vulkan",
+            Self::Cuda => "CUDA",
+            Self::Hip => "HIP",
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct MetricConfig {
     pub kind: MetricKind,
@@ -79,8 +105,9 @@ pub struct MetricConfig {
     pub tolerance: f64,
     /// CVVDP display model key (e.g. standard_fhd, standard_hdr_pq).
     pub display: String,
-    /// Vship GPU index (see `FFVship --list-gpu`).
+    /// GPU index within the selected backend (see `FFVship`, `FFVship-cuda`, or `FFVship-hip --list-gpu`).
     pub gpu: u32,
+    pub backend: VshipBackend,
 }
 
 /// Reference facts shared by every trial of one scene.
@@ -174,12 +201,17 @@ impl MetricConfig {
                 }
                 let output = run(
                     vship_command(self, metric, &reference.path, distorted, &result),
-                    "FFVship (install the Vulkan build of Vship)",
+                    &format!(
+                        "{} (install the {} build of Vship)",
+                        self.backend.executable(),
+                        self.backend.name()
+                    ),
                 )
                 .await?;
                 let json = tokio::fs::read_to_string(&result).await.map_err(|e| {
                     format!(
-                        "FFVship did not produce readable {}: {e}; {}",
+                        "{} did not produce readable {}: {e}; {}",
+                        self.backend.executable(),
                         result.display(),
                         diagnostics(&output)
                     )
@@ -250,7 +282,7 @@ fn vship_command(
     distorted: &str,
     result: &Path,
 ) -> Command {
-    let mut command = Command::new("FFVship");
+    let mut command = Command::new(config.backend.executable());
     captured(&mut command).args([
         "--source",
         reference,
@@ -595,6 +627,7 @@ mod tests {
             tolerance: 0.1,
             display: "standard_fhd".into(),
             gpu: 0,
+            backend: VshipBackend::Vulkan,
         }
     }
 
@@ -664,41 +697,48 @@ mod tests {
     }
 
     #[test]
-    fn ffvship_receives_metric_gpu_and_display() {
+    fn ffvship_receives_backend_metric_gpu_and_display() {
         for (kind, metric) in [
             (MetricKind::Cvvdp, "CVVDP"),
             (MetricKind::Butteraugli, "Butteraugli"),
             (MetricKind::Ssimulacra2, "SSIMULACRA2"),
         ] {
-            let mut c = config(kind);
-            c.gpu = 3;
-            c.display = "standard_hdr_pq".into();
-            assert_eq!(kind.vship_metric(), Some(metric));
-            let command = vship_command(
-                &c,
-                metric,
-                "ref.mkv",
-                "trial dir/trial.ivf",
-                Path::new("out.json"),
-            );
-            assert_eq!(command.as_std().get_program(), "FFVship");
-            let a = args(&command);
-            for pair in [
-                ["--source", "ref.mkv"],
-                ["--encoded", "trial dir/trial.ivf"],
-                ["--metric", metric],
-                ["--gpu-id", "3"],
-                ["--threads", "1"],
-                ["--gpu-threads", VSHIP_GPU_THREADS],
-                ["--json", "out.json"],
+            for (backend, executable) in [
+                (VshipBackend::Vulkan, "FFVship"),
+                (VshipBackend::Cuda, "FFVship-cuda"),
+                (VshipBackend::Hip, "FFVship-hip"),
             ] {
-                assert!(a.windows(2).any(|a| a == pair), "{kind:?} {pair:?}");
+                let mut c = config(kind);
+                c.gpu = 3;
+                c.display = "standard_hdr_pq".into();
+                c.backend = backend;
+                assert_eq!(kind.vship_metric(), Some(metric));
+                let command = vship_command(
+                    &c,
+                    metric,
+                    "ref.mkv",
+                    "trial dir/trial.ivf",
+                    Path::new("out.json"),
+                );
+                assert_eq!(command.as_std().get_program(), executable);
+                let a = args(&command);
+                for pair in [
+                    ["--source", "ref.mkv"],
+                    ["--encoded", "trial dir/trial.ivf"],
+                    ["--metric", metric],
+                    ["--gpu-id", "3"],
+                    ["--threads", "1"],
+                    ["--gpu-threads", VSHIP_GPU_THREADS],
+                    ["--json", "out.json"],
+                ] {
+                    assert!(a.windows(2).any(|a| a == pair), "{kind:?} {pair:?}");
+                }
+                assert_eq!(
+                    a.windows(2)
+                        .any(|a| a == ["--displayModel", "standard_hdr_pq"]),
+                    kind == MetricKind::Cvvdp
+                );
             }
-            assert_eq!(
-                a.windows(2)
-                    .any(|a| a == ["--displayModel", "standard_hdr_pq"]),
-                kind == MetricKind::Cvvdp
-            );
         }
     }
 
@@ -1091,9 +1131,7 @@ else
 fi
 "##,
         );
-        install(
-            "FFVship",
-            r##"#!/bin/sh
+        let ffvship_mock = r##"#!/bin/sh
 while [ "$#" -gt 0 ]; do
   case "$1" in
     --source) source=$2; shift 2 ;;
@@ -1112,6 +1150,8 @@ case "$MOCK_SCENARIO" in
   vship_bad_result) printf '[[nan], [1], [2]]' > "$json"; exit 0 ;;
   vship_truncated) printf '[[1], [2]]' > "$json"; exit 0 ;;
   vship_gpu) [ "$gpu" = 2 ] || { printf 'wrong gpu %s' "$gpu" >&2; exit 2; } ;;
+  vship_cuda) [ "${0##*/}" = FFVship-cuda ] || { printf 'wrong executable %s' "$0" >&2; exit 2; } ;;
+  vship_hip) [ "${0##*/}" = FFVship-hip ] || { printf 'wrong executable %s' "$0" >&2; exit 2; } ;;
   # FFMS2 reads x265's raw HEVC directly; no remux is needed.
   vship_hevc) [ "$encoded" = trial.hevc ] || { printf 'raw HEVC was not passed through' >&2; exit 2; } ;;
 esac
@@ -1137,8 +1177,13 @@ case "$metric" in
   *) printf 'unknown metric %s' "$metric" >&2; exit 2 ;;
 esac
 printf '[%s]' "${out%, }" > "$json"
-"##,
-        );
+"##;
+        for name in ["FFVship", "FFVship-cuda", "FFVship-hip"] {
+            install(name, ffvship_mock);
+        }
+        let bin_no_vship = root.join("bin_no_vship");
+        std::fs::create_dir(&bin_no_vship).unwrap();
+        std::fs::copy(bin.join("ffprobe"), bin_no_vship.join("ffprobe")).unwrap();
         let scenarios = [
             ("probe_failure", MetricKind::Ssimulacra2),
             ("probe_stderr", MetricKind::Butteraugli),
@@ -1157,6 +1202,10 @@ printf '[%s]' "${out%, }" > "$json"
             ("butter_success", MetricKind::Butteraugli),
             ("ssimulacra2_success", MetricKind::Ssimulacra2),
             ("vship_gpu", MetricKind::Ssimulacra2),
+            ("vship_cuda", MetricKind::Ssimulacra2),
+            ("vship_hip", MetricKind::Ssimulacra2),
+            ("vship_cuda_missing", MetricKind::Ssimulacra2),
+            ("vship_hip_missing", MetricKind::Ssimulacra2),
             ("vship_hevc", MetricKind::Ssimulacra2),
             ("vship_failure", MetricKind::Cvvdp),
             ("vship_missing_result", MetricKind::Butteraugli),
@@ -1166,8 +1215,12 @@ printf '[%s]' "${out%, }" > "$json"
         for (scenario, kind) in scenarios {
             let work = root.join(scenario);
             std::fs::create_dir(&work).unwrap();
+            let env_bin = match scenario {
+                "vship_cuda_missing" | "vship_hip_missing" => bin_no_vship.clone(),
+                _ => bin.clone(),
+            };
             TEST_METRIC_ENV
-                .scope((bin.clone(), scenario.into()), async {
+                .scope((env_bin, scenario.into()), async {
                     mock_metric_scenario(scenario, kind, &work).await;
                 })
                 .await;
@@ -1186,8 +1239,11 @@ printf '[%s]' "${out%, }" > "$json"
     #[cfg(unix)]
     async fn mock_metric_scenario(scenario: &str, kind: MetricKind, work: &Path) {
         let mut c = config(kind);
-        if scenario == "vship_gpu" {
-            c.gpu = 2;
+        match scenario {
+            "vship_gpu" => c.gpu = 2,
+            "vship_cuda" | "vship_cuda_missing" => c.backend = VshipBackend::Cuda,
+            "vship_hip" | "vship_hip_missing" => c.backend = VshipBackend::Hip,
+            _ => (),
         }
         let prepared = c.prepare_reference("ref.mkv", 3).await;
         let expected_prepare_error = match scenario {
@@ -1229,7 +1285,9 @@ printf '[%s]' "${out%, }" > "$json"
             "evaluate_workdir_error" => Some("create metric work directory"),
             "stale_result_remove_error" => Some("remove stale FFVship result"),
             "vship_failure" => Some("Vulkan device lost"),
-            "vship_missing_result" => Some("did not produce readable"),
+            "vship_cuda_missing" => Some("FFVship-cuda (install the CUDA build of Vship)"),
+            "vship_hip_missing" => Some("FFVship-hip (install the HIP build of Vship)"),
+            "vship_missing_result" => Some("FFVship did not produce readable"),
             "vship_bad_result" => Some("invalid FFVship"),
             "vship_truncated" => Some("scored 2 frames, expected 3"),
             _ => None,
@@ -1245,7 +1303,9 @@ printf '[%s]' "${out%, }" > "$json"
                 // Per-frame INF-norm distances 1, 2 and 3.
                 "butter_success" => 2.0,
                 // Per-frame scores 79, 80 and 81; a stale result is ignored.
-                "ssimulacra2_success" | "vship_gpu" | "vship_hevc" => 80.0,
+                "ssimulacra2_success" | "vship_gpu" | "vship_cuda" | "vship_hip" | "vship_hevc" => {
+                    80.0
+                }
                 _ => panic!("unknown scenario: {scenario}"),
             };
             assert_eq!(result.unwrap(), expected, "{scenario}");

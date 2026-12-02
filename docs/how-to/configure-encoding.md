@@ -40,39 +40,74 @@ The target and tolerance are in the chosen metric's native units. The search aim
 
 ## Use GPU metrics
 
-CVVDP, Butteraugli, and SSIMULACRA2 require an explicit target and use Vship's `FFVship` with a Vulkan device. The Docker image includes the Vulkan build and Mesa drivers, not CUDA or HIP builds of FFVship. A usable Vulkan driver is required for hardware acceleration. For NVIDIA, install the NVIDIA Container Toolkit; the image requests the `graphics` driver capability needed for Vulkan:
+CVVDP, Butteraugli, and SSIMULACRA2 require an explicit target and use Vship. Select the backend with `--metric-backend`:
+
+| Backend | GPU support | FFVship executable |
+| --- | --- | --- |
+| `vulkan` (default) | NVIDIA, AMD, or Intel with a Vulkan driver | `FFVship` |
+| `cuda` | NVIDIA | `FFVship-cuda` |
+| `hip` | AMD | `FFVship-hip` |
+
+The Docker image includes all three backends—built for all CUDA 13.5 architectures (compute capability 7.5 / Turing and newer) and all AMD architectures targeted by Vship 5.1.2—as well as the CUDA and ROCm runtimes and Mesa Vulkan drivers. CUDA requires a CUDA 13.x-compatible NVIDIA driver; older NVIDIA GPUs or drivers can use the default Vulkan backend. GPU hardware is not needed to build the image.
+
+For NVIDIA CUDA or Vulkan, install the NVIDIA Container Toolkit and use `--gpus all`. The image requests both the `compute` capability for CUDA and the `graphics` capability that injects NVIDIA's Vulkan ICD:
 
 ```bash
+# NVIDIA with CUDA
+docker run --rm --gpus all -v "$(pwd):/video" -it cogman/sav1n:latest \
+  -i input.mkv -v script.vpy --metric ssimulacra2 --target 80 \
+  --metric-backend cuda
+
+# The same NVIDIA GPU with Vulkan (the default backend)
 docker run --rm --gpus all -v "$(pwd):/video" -it cogman/sav1n:latest \
   -i input.mkv -v script.vpy --metric ssimulacra2 --target 80
 ```
 
-For AMD or Intel, expose `/dev/dri`:
+For AMD or Intel Vulkan, expose `/dev/dri`:
 
 ```bash
 docker run --rm --device /dev/dri -v "$(pwd):/video" -it cogman/sav1n:latest \
   -i input.mkv -v script.vpy --metric ssimulacra2 --target 80
 ```
 
-If the host's `/dev/dri/renderD*` device is not world-accessible, also pass `--group-add` with the host render group ID. Run `FFVship --list-gpu` on a host installation to list device indices, or override the image entrypoint and use the same GPU access options as the encode:
+AMD HIP additionally requires `/dev/kfd`:
 
 ```bash
-docker run --rm --device /dev/dri --entrypoint FFVship cogman/sav1n:latest --list-gpu
+docker run --rm --device /dev/dri --device /dev/kfd \
+  -v "$(pwd):/video" -it cogman/sav1n:latest \
+  -i input.mkv -v script.vpy --metric ssimulacra2 --target 80 \
+  --metric-backend hip
 ```
 
-For NVIDIA, substitute `--gpus all` for `--device /dev/dri`. Select a device with `--metric-gpu`. Mesa's llvmpipe software device, if available, also appears in the list and runs on the CPU, but slowly.
+If the GPU device nodes are not world-accessible, also pass `--group-add` with the host `render` group ID and, for AMD HIP, the `video` group ID. To list device indices, override the image entrypoint and use the same GPU access options as the encode:
+
+```bash
+# Vulkan; substitute --gpus all for --device /dev/dri on NVIDIA
+docker run --rm --device /dev/dri --entrypoint FFVship cogman/sav1n:latest --list-gpu
+
+# NVIDIA CUDA
+docker run --rm --gpus all --entrypoint FFVship-cuda cogman/sav1n:latest --list-gpu
+
+# AMD HIP
+docker run --rm --device /dev/dri --device /dev/kfd \
+  --entrypoint FFVship-hip cogman/sav1n:latest --list-gpu
+```
+
+Select a device with `--metric-gpu`; indices are specific to the selected backend. Mesa's llvmpipe software device, if available, appears in the Vulkan list and runs on the CPU, but slowly.
 
 Examples using a locally installed Sav1n:
 
 ```bash
 sav1n -i input.mkv -v script.vpy --metric cvvdp --target 8 \
   --cvvdp-display standard_fhd --metric-gpu 0
-sav1n -i input.mkv -v script.vpy --metric butteraugli --target 5
-sav1n -i input.mkv -v script.vpy --metric ssimulacra2 --target 80
+sav1n -i input.mkv -v script.vpy --metric butteraugli --target 5 \
+  --metric-backend cuda
+sav1n -i input.mkv -v script.vpy --metric ssimulacra2 --target 80 \
+  --metric-backend hip
 ```
 
 These targets are examples, **not equivalent quality levels**. Choose a CVVDP display model matching the viewing conditions, particularly for HDR. Vship can reject incompatible reference and trial color tags; see [quality metrics and the search](../explanation/quality-metrics.md) before changing targets or working with HDR or full-range content.
 
 ## Run outside Docker
 
-Build Sav1n with `cargo build --release` and run `target/release/sav1n`. Install the external programs listed in the [requirements reference](../reference/cli.md#requirements), along with any plugins required by your VapourSynth script. VMAF needs FFmpeg built with `libvmaf` and the model at `/usr/local/share/model/vmaf_v0.6.1.json`; GPU metrics need `FFVship` on `PATH` and a Vulkan device.
+Build Sav1n with `cargo build --release` and run `target/release/sav1n`. Install the external programs listed in the [requirements reference](../reference/cli.md#requirements), along with any plugins required by your VapourSynth script. VMAF needs FFmpeg built with `libvmaf` and the model at `/usr/local/share/model/vmaf_v0.6.1.json`. For GPU metrics, install the executable for the selected backend on `PATH`, its `libvship.so`, and the matching GPU runtime. The backend-specific executable names match the table above.
