@@ -49,7 +49,10 @@ static GLOBAL: MiMalloc = MiMalloc;
 
 #[tokio::main]
 async fn main() {
-    shutdown::install();
+    shutdown::run(encode_files()).await;
+}
+
+async fn encode_files() -> Result<(), JoinError> {
     let options = extract_options();
 
     let targets: Vec<PathBuf> = options
@@ -101,16 +104,16 @@ async fn main() {
                 .await
             })
             .id();
-        finish_file(wait_for_next_file(&can_do_next, &mut tasks, current).await).await;
+        wait_for_next_file(&can_do_next, &mut tasks, current)
+            .await
+            .inspect_err(|_| tasks.detach_all())?;
     }
 
     // Collect files as they finish, so any failure stops the rest right away.
     while let Some(result) = tasks.join_next().await {
-        finish_file(result).await;
+        result.inspect_err(|_| tasks.detach_all())?;
     }
-    if shutdown::is_shutting_down() {
-        std::future::pending::<()>().await;
-    }
+    Ok(())
 }
 
 /// Wait until the `current` file's VapourSynth output has been read, so the
@@ -138,14 +141,6 @@ async fn wait_for_next_file(
                 }
             }
         }
-    }
-}
-
-/// A failed file stops every encoder, removes temporary folders and exits
-/// nonzero. The panic hook has already printed the cause.
-async fn finish_file(result: Result<(), JoinError>) {
-    if result.is_err() {
-        shutdown::fail(1).await;
     }
 }
 
@@ -340,7 +335,9 @@ async fn concat(input_path: PathBuf, tmp_folder: String, scenes: u32, container_
             .unwrap(),
     );
 
-    let has_timecodes = Path::new(format!("{}/timecodes.txt", tmp_folder).as_str()).exists();
+    let has_timecodes = tokio::fs::try_exists(format!("{}/timecodes.txt", tmp_folder))
+        .await
+        .expect("could not check for timecodes file");
     let options = mkvmerge_options(
         &output_name,
         &tmp_folder,
@@ -349,12 +346,10 @@ async fn concat(input_path: PathBuf, tmp_folder: String, scenes: u32, container_
         has_timecodes,
     );
 
-    serde_json::to_writer(
-        &std::fs::File::create(format!("{}/options.json", tmp_folder).as_str())
-            .expect("could not create options file"),
-        &options,
-    )
-    .expect("Failed to serialize options file");
+    let options = serde_json::to_vec(&options).expect("Failed to serialize options file");
+    tokio::fs::write(format!("{}/options.json", tmp_folder), options)
+        .await
+        .expect("could not write options file");
 
     println!("Writing {}", output_name);
     let mut mkvmerge = Command::new("mkvmerge");
@@ -369,38 +364,50 @@ async fn concat(input_path: PathBuf, tmp_folder: String, scenes: u32, container_
         Some(0) => {}
         Some(1) => eprintln!("mkvmerge completed with warnings while writing {output_name}"),
         _ => {
-            let _ = std::fs::remove_file(&output_name);
+            let _ = remove_file(&output_name).await;
             panic!("mkvmerge failed with {status} while writing {output_name}");
         }
     }
 }
 
 fn encode_audio(i: String, permits: Arc<Semaphore>, tmp_folder: String) -> JoinHandle<()> {
-    task::spawn(async move {
-        permits.acquire().await.unwrap().forget();
+    let audio = async move {
+        let _permit = permits.acquire().await.unwrap();
         let mut ffprobe = Command::new("ffprobe");
         ffprobe
             .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .arg("-hide_banner")
+            .args(["-v", "error"])
             .arg("-print_format")
             .arg("json")
             .arg("-show_streams")
             .arg(&i);
+        #[cfg(test)]
+        configure_test_pipeline_command(&mut ffprobe);
         let probe_results = TrackedChild::spawn(ffprobe)
             .unwrap()
             .wait_with_output()
             .await
             .unwrap();
+        assert!(
+            probe_results.status.success(),
+            "ffprobe failed for {i}: {}",
+            probe_results.status
+        );
 
         let probe_result: Value = serde_json::from_slice(&probe_results.stdout).unwrap();
         let streams = probe_result["streams"].as_array().unwrap();
 
-        let audio_encode = audio_encode_command(&i, streams, &tmp_folder);
-        let mut child = TrackedChild::spawn(audio_encode).unwrap();
-        child.wait().await.unwrap();
-        permits.add_permits(1);
-    })
+        let mut child =
+            TrackedChild::spawn(audio_encode_command(&i, streams, &tmp_folder)).unwrap();
+        let status = child.wait().await.unwrap();
+        assert!(
+            status.success(),
+            "ffmpeg audio encode failed for {i}: {status}"
+        );
+    };
+    #[cfg(test)]
+    let audio = inherit_test_command_env(audio);
+    task::spawn(audio)
 }
 
 fn audio_encode_command(input: &str, streams: &[Value], tmp_folder: &str) -> Command {
@@ -412,9 +419,8 @@ fn audio_encode_command(input: &str, streams: &[Value], tmp_folder: &str) -> Com
     };
     audio_encode
         .stdin(Stdio::null())
-        .stderr(Stdio::null())
         .stdout(Stdio::null())
-        .arg("-nostdin")
+        .args(["-loglevel", "error", "-nostdin"])
         .arg("-y")
         .arg("-i")
         .arg(input)
@@ -445,6 +451,8 @@ fn audio_encode_command(input: &str, streams: &[Value], tmp_folder: &str) -> Com
         .arg("-c:s")
         .arg(subtitles)
         .arg(format!("{}/audio.mkv", tmp_folder));
+    #[cfg(test)]
+    configure_test_pipeline_command(&mut audio_encode);
     audio_encode
 }
 
@@ -519,21 +527,32 @@ fn process(
 struct SceneWriter {
     child: TrackedChild,
     input: tokio::process::ChildStdin,
+    frames: u64,
 }
 
 impl SceneWriter {
     fn close(self) -> SceneFile {
         drop(self.input);
-        SceneFile(self.child)
+        SceneFile {
+            child: self.child,
+            frames: self.frames,
+        }
     }
 }
 
-struct SceneFile(TrackedChild);
+/// A scene whose frames have all been handed to the FFV1 writer.
+struct SceneFile {
+    child: TrackedChild,
+    /// Frames written, so the reference never has to be decoded to count them.
+    frames: u64,
+}
 
 impl SceneFile {
-    async fn wait(mut self) {
-        let status = self.0.wait().await.unwrap();
+    /// Wait for the writer and return the scene's frame count.
+    async fn wait(mut self) -> u64 {
+        let status = self.child.wait().await.unwrap();
         assert!(status.success(), "ffmpeg failed while writing a scene");
+        self.frames
     }
 }
 
@@ -631,12 +650,17 @@ async fn create_scene_file(tmp_folder: &str, scene: u32, header: Arc<VideoHeader
     let mut child = TrackedChild::spawn(ffv1_scene_command(&path)).unwrap();
     let mut input = child.stdin.take().unwrap();
     input.write_all(&header.as_bytes).await.unwrap();
-    SceneWriter { child, input }
+    SceneWriter {
+        child,
+        input,
+        frames: 0,
+    }
 }
 
 async fn write_scene_frame(mut writer: SceneWriter, frame: Arc<Frame>) -> SceneWriter {
     writer.input.write_all(b"FRAME\x0A").await.unwrap();
     writer.input.write_all(frame.data()).await.unwrap();
+    writer.frames += 1;
     writer
 }
 
@@ -668,7 +692,7 @@ async fn compress_scene(
 ) -> JoinHandle<()> {
     let mut permits = encoding_scenes.acquire_many_owned(2).await.unwrap();
     let scene = async move {
-        scene_file.wait().await;
+        let frames = scene_file.wait().await;
         let first_pass = async {
             if let Some(mut first_pass) =
                 first_pass(scene_number, tmp_folder.clone(), encoder.clone()).await
@@ -678,7 +702,7 @@ async fn compress_scene(
         };
         let (_, reference) = join!(
             first_pass,
-            prepare_reference(scene_number, &tmp_folder, &metric)
+            prepare_reference(scene_number, &tmp_folder, &metric, frames)
         );
         let reference = Arc::new(reference);
         let mut initial_min = 20;
@@ -873,14 +897,16 @@ async fn cleanup(scene_number: u32, tmp_folder: String) {
 }
 
 /// Probe the scene reference once; every trial of the scene shares it.
+/// `frames` is the number of frames written to the scene.
 async fn prepare_reference(
     scene_number: u32,
     tmp_folder: &str,
     metric: &MetricConfig,
+    frames: u64,
 ) -> PreparedReference {
     let scene_str = format!("{}/{:06}", tmp_folder, scene_number);
     match metric
-        .prepare_reference(&format!("{}.mkv", scene_str))
+        .prepare_reference(&format!("{}.mkv", scene_str), frames)
         .await
     {
         Ok(reference) => reference,
@@ -1079,7 +1105,8 @@ fn aom_firstpass_for_scene_detection(
                 aom_input.shutdown().await.unwrap();
                 // Drop input at this point to kill the pipe and cause AOM to flush
                 drop(aom_input);
-                aom.wait().await.expect("AOM crashed");
+                let status = aom.wait().await.expect("failed to wait for aomenc");
+                assert!(status.success(), "aomenc scene detection failed: {status}");
                 aom_finished.store(true, Ordering::Release);
                 // Allows for the stats to process to the end
                 analyzed_aom_frames.add_permits(99999);
@@ -1104,6 +1131,8 @@ fn start_aom_scene_detection(tmp_folder: String) -> TrackedChild {
         .arg("/dev/null")
         .arg("-")
         .stdin(Stdio::piped());
+    #[cfg(test)]
+    configure_test_pipeline_command(&mut command);
     TrackedChild::spawn(command).unwrap()
 }
 
@@ -1128,7 +1157,7 @@ fn start_vspipe(input: &str, vpy: &str, tmp_folder: String) -> TrackedChild {
 
 fn cli() -> ClapCommand {
     ClapCommand::new("sav1n")
-        .version("0.0.1")
+        .version(env!("CARGO_PKG_VERSION"))
         .author("Thomas May")
         .arg(
             Arg::new("input")
@@ -1149,7 +1178,7 @@ fn cli() -> ClapCommand {
             Arg::new("encoders")
                 .short('e')
                 .long("encoders")
-                .help("Number of encoder processes (minimum 2; each scene uses 2)")
+                .help("Concurrency permits, at least 2: a scene uses 2 while searching and 1 for its final encode; audio uses 1. Not a cap on processes or threads")
                 .default_value("12")
                 .value_parser(encoder_count),
         )
@@ -1201,6 +1230,7 @@ fn cli() -> ClapCommand {
             Arg::new("cpu_used")
                 .short('c')
                 .long("cpu_used")
+                .help("Encoder speed for the final encode of each scene (x265: preset index)")
                 .default_value("0")
                 .value_parser(value_parser!(u32)),
         )
@@ -1359,7 +1389,7 @@ mod tests {
                     .unwrap();
                 writer = write_scene_frame(writer, frame).await;
             }
-            writer.close().wait().await;
+            assert_eq!(writer.close().wait().await, 64);
         }
         let metric = Arc::new(MetricConfig {
             kind: MetricKind::Butteraugli,
@@ -1368,7 +1398,7 @@ mod tests {
             display: "standard_fhd".into(),
             gpu: 0,
         });
-        let reference = Arc::new(prepare_reference(0, &dir, &metric).await);
+        let reference = Arc::new(prepare_reference(0, &dir, &metric, 64).await);
         for encoder in [
             Arc::new(Av1Encoder {}) as Arc<dyn Encoder + Send + Sync>,
             Arc::new(Vp9Encoder {}),
@@ -1428,6 +1458,71 @@ mod tests {
             let path = root.join(name);
             std::fs::write(&path, script).unwrap();
             std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+
+        #[tokio::test]
+        async fn audio_commands_fail_on_nonzero_exit() {
+            let root = TestDir(
+                std::env::temp_dir().join(format!("sav1n mock audio {}", std::process::id())),
+            );
+            std::fs::create_dir(&root.0).unwrap();
+            executable(&root.0, "ffmpeg", "#!/bin/sh\nexit 13\n");
+            let dir = root.0.to_str().unwrap().to_owned();
+            let permits = Arc::new(Semaphore::new(1));
+            for (code, expected) in [
+                (12, "ffprobe failed for input.mkv: exit status: 12"),
+                (
+                    0,
+                    "ffmpeg audio encode failed for input.mkv: exit status: 13",
+                ),
+            ] {
+                executable(
+                    &root.0,
+                    "ffprobe",
+                    &format!("#!/bin/sh\nprintf '%s\\n' '{{\"streams\":[]}}'\nexit {code}\n"),
+                );
+                let result = TEST_PIPELINE_ENV
+                    .scope((root.0.clone(), dir.clone()), async {
+                        encode_audio("input.mkv".into(), permits.clone(), dir.clone()).await
+                    })
+                    .await;
+                let error = panic_message(result.unwrap_err());
+                assert!(error.contains(expected), "{error}");
+                assert_eq!(permits.available_permits(), 1);
+            }
+        }
+
+        #[tokio::test]
+        async fn scene_detection_fails_on_nonzero_exit() {
+            let root = TestDir(
+                std::env::temp_dir()
+                    .join(format!("sav1n mock scene detection {}", std::process::id())),
+            );
+            std::fs::create_dir(&root.0).unwrap();
+            executable(&root.0, "nice", "#!/bin/sh\n/bin/cat >/dev/null\nexit 14\n");
+            let header = VideoHeader::read(&mut &b"YUV4MPEG2 W2 H2 F24:1 C420\n"[..])
+                .await
+                .unwrap();
+            let buffer = Arc::new(FrameBuffer::new(8, header.clone()));
+            assert_eq!(read_frames(&buffer, &mut &b"FRAME\nABCDEF"[..]).await.0, 1);
+            let dir = root.0.to_str().unwrap().to_owned();
+            let result = TEST_PIPELINE_ENV
+                .scope((root.0.clone(), dir.clone()), async {
+                    aom_firstpass_for_scene_detection(
+                        header,
+                        Arc::new(Semaphore::new(0)),
+                        Arc::new(AtomicBool::new(false)),
+                        buffer,
+                        dir,
+                    )
+                    .await
+                })
+                .await;
+            let error = panic_message(result.unwrap_err());
+            assert!(
+                error.contains("aomenc scene detection failed: exit status: 14"),
+                "{error}"
+            );
         }
 
         // Run in-process so coverage tools see the production paths, while
@@ -1625,10 +1720,11 @@ printf '[[0, 0, 1], [0, 0, 2], [0, 0, 3]]' > "$json"
                             writer = write_scene_frame(writer, frame).await;
                             buffer.pop().await;
                         }
-                        writer.close().wait().await;
+                        let frames = writer.close().wait().await;
+                        assert_eq!(frames, 3);
 
                         let butter = metric(MetricKind::Butteraugli);
-                        let reference = Arc::new(prepare_reference(7, &dir, &butter).await);
+                        let reference = Arc::new(prepare_reference(7, &dir, &butter, frames).await);
                         let encoder: Arc<dyn Encoder + Send + Sync> = Arc::new(MockEncoder {
                             first_pass: false,
                             fail: false,
@@ -1758,19 +1854,20 @@ printf '[[0, 0, 1], [0, 0, 2], [0, 0, 3]]' > "$json"
             assert!(log
                 .lines()
                 .any(|line| line.starts_with("encoder second ") && line.contains(" 4 2 ")));
+            // The reference is probed once, for headers only; its frame
+            // count comes from the scene writer rather than a decode.
             assert_eq!(
                 log.lines()
-                    .filter(|line| line.starts_with("probe ")
-                        && line.contains("-count_frames")
-                        && line.contains("000001.mkv"))
+                    .filter(|line| line.starts_with("probe ") && line.contains("000001.mkv"))
                     .count(),
                 1
             );
+            assert!(!log.contains("-count_frames"));
 
             // Reference preparation is shared; two probes have separate workspaces.
             std::fs::write(root.join("000002.mkv"), "reference").unwrap();
             let cvvdp = metric(MetricKind::Cvvdp);
-            let reference = Arc::new(prepare_reference(2, &dir, &cvvdp).await);
+            let reference = Arc::new(prepare_reference(2, &dir, &cvvdp, 1).await);
             let (a, b) = tokio::join!(
                 evaluate_trial(
                     2,
@@ -1802,7 +1899,7 @@ printf '[[0, 0, 1], [0, 0, 2], [0, 0, 3]]' > "$json"
             // Lower-is-better distances are negated when returned to CQ search.
             std::fs::write(root.join("000003.mkv"), "reference").unwrap();
             let butter = metric(MetricKind::Butteraugli);
-            let reference = Arc::new(prepare_reference(3, &dir, &butter).await);
+            let reference = Arc::new(prepare_reference(3, &dir, &butter, 1).await);
             let score =
                 evaluate_trial(3, 30, 3, 2, dir.clone(), encoder.clone(), butter, reference).await;
             assert_eq!(score, -1.25);
@@ -1812,7 +1909,7 @@ printf '[[0, 0, 1], [0, 0, 2], [0, 0, 3]]' > "$json"
             // SSIMULACRA2 is higher-is-better and reported in native units.
             std::fs::write(root.join("000003.mkv"), "reference").unwrap();
             let ssimu2 = metric(MetricKind::Ssimulacra2);
-            let reference = Arc::new(prepare_reference(3, &dir, &ssimu2).await);
+            let reference = Arc::new(prepare_reference(3, &dir, &ssimu2, 1).await);
             let score =
                 evaluate_trial(3, 31, 3, 2, dir.clone(), encoder.clone(), ssimu2, reference).await;
             assert_eq!(score, 81.5);
@@ -1830,7 +1927,7 @@ printf '[[0, 0, 1], [0, 0, 2], [0, 0, 3]]' > "$json"
             std::fs::write(root.join("fail-probe"), "").unwrap();
             let child_dir = dir.clone();
             let error = tokio::spawn(inherit_test_command_env(async move {
-                prepare_reference(4, &child_dir, &metric(MetricKind::Cvvdp)).await
+                prepare_reference(4, &child_dir, &metric(MetricKind::Cvvdp), 1).await
             }))
             .await
             .unwrap_err();
@@ -1843,7 +1940,7 @@ printf '[[0, 0, 1], [0, 0, 2], [0, 0, 3]]' > "$json"
 
             // Trial failures identify the scene and CQ and still remove workspaces.
             let vmaf = metric(MetricKind::Vmaf);
-            let reference = Arc::new(prepare_reference(4, &dir, &vmaf).await);
+            let reference = Arc::new(prepare_reference(4, &dir, &vmaf, 1).await);
             for (flag, failing_encoder, expected) in [
                 (None, true, "trial encoder failed"),
                 (
@@ -2412,6 +2509,8 @@ printf '[[0, 0, 1], [0, 0, 2], [0, 0, 3]]' > "$json"
         assert_eq!(
             args,
             [
+                "-loglevel",
+                "error",
                 "-nostdin",
                 "-y",
                 "-i",
@@ -2453,6 +2552,8 @@ printf '[[0, 0, 1], [0, 0, 2], [0, 0, 3]]' > "$json"
         assert_eq!(
             args,
             [
+                "-loglevel",
+                "error",
                 "-nostdin",
                 "-y",
                 "-i",
@@ -2493,6 +2594,8 @@ printf '[[0, 0, 1], [0, 0, 2], [0, 0, 3]]' > "$json"
         assert_eq!(
             args,
             [
+                "-loglevel",
+                "error",
                 "-nostdin",
                 "-y",
                 "-i",

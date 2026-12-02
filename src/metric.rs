@@ -9,9 +9,11 @@
 //! FFVship's per-frame JSON into its own work directory; see upstream
 //! src/FFVship.cpp for the format.
 //!
-//! Work that depends only on the reference (its decoded frame count and color
-//! tags) runs once per scene in `prepare_reference`; each trial then only
-//! demuxes to count its packets.
+//! Work that depends only on the reference runs once per scene in
+//! `prepare_reference`: its stream headers are probed for size and color tags,
+//! and its frame count is the number of frames the scene writer stored, so it
+//! is never decoded just to be counted. Each trial then only demuxes to count
+//! its packets.
 //!
 //! Aggregation, in native units:
 //! - CVVDP is temporal: FFVship reports a cumulative score per frame and the
@@ -114,11 +116,19 @@ impl MetricConfig {
         Ok(())
     }
 
-    /// Decode and probe the reference once per scene, rejecting color tags
-    /// Vship cannot convert.
-    pub async fn prepare_reference(&self, reference: &str) -> Result<PreparedReference, String> {
+    /// Probe the reference's stream headers once per scene, rejecting color
+    /// tags Vship cannot convert. `frames` is the number of frames written to
+    /// the reference scene; trials must match it.
+    pub async fn prepare_reference(
+        &self,
+        reference: &str,
+        frames: u64,
+    ) -> Result<PreparedReference, String> {
         self.validate()?;
-        let info = probe(reference, Count::Decoded).await?;
+        if frames == 0 {
+            return Err(format!("reference {reference:?} has no frames"));
+        }
+        let info = probe(reference, Frames::Known(frames)).await?;
         if self.kind.vship_metric().is_some() {
             vship_color(&info).map_err(|e| format!("reference {reference:?}: {e}"))?;
         }
@@ -139,7 +149,7 @@ impl MetricConfig {
     ) -> Result<f64, String> {
         self.validate()?;
         let reference_info = &reference.info;
-        let distorted_info = probe(distorted, Count::Packets).await?;
+        let distorted_info = probe(distorted, Frames::CountPackets).await?;
         validate_pair(reference_info, &distorted_info)?;
         tokio::fs::create_dir_all(work_dir)
             .await
@@ -375,51 +385,40 @@ struct VideoInfo {
 }
 
 #[derive(Clone, Copy, Debug)]
-enum Count {
-    /// Decode every frame; used once per scene for the reference.
-    Decoded,
+enum Frames {
+    /// Already known: the reference scene's writer counted the frames it
+    /// stored, so only the stream headers are read.
+    Known(u64),
     /// Demux only. IVF holds one temporal unit or superframe per shown frame,
     /// raw HEVC is parsed into access units, and FFV1 stores frames
     /// individually. The metric's own decoding (FFmpeg with -xerror, or
     /// FFVship's per-frame score count) catches undecodable trials.
-    Packets,
+    CountPackets,
 }
 
-impl Count {
-    fn flag(self) -> &'static str {
-        match self {
-            Self::Decoded => "-count_frames",
-            Self::Packets => "-count_packets",
-        }
-    }
+const PACKET_COUNT_KEY: &str = "nb_read_packets";
 
-    fn key(self) -> &'static str {
+impl Frames {
+    fn flag(self) -> Option<&'static str> {
         match self {
-            Self::Decoded => "nb_read_frames",
-            Self::Packets => "nb_read_packets",
+            Self::Known(_) => None,
+            Self::CountPackets => Some("-count_packets"),
         }
     }
 }
 
-async fn probe(path: &str, count: Count) -> Result<VideoInfo, String> {
+async fn probe(path: &str, frames: Frames) -> Result<VideoInfo, String> {
     let mut command = Command::new("ffprobe");
+    let count_entry = match frames {
+        Frames::Known(_) => String::new(),
+        Frames::CountPackets => format!("{PACKET_COUNT_KEY},"),
+    };
     let entries = format!(
-        "stream=width,height,{},color_primaries,color_transfer,color_space,color_range",
-        count.key()
+        "stream=width,height,{count_entry}color_primaries,color_transfer,color_space,color_range"
     );
-    captured(&mut command).args([
-        "-v",
-        "error",
-        "-select_streams",
-        "v:0",
-        count.flag(),
-        "-show_entries",
-        &entries,
-        "-of",
-        "json",
-        "-i",
-        path,
-    ]);
+    captured(&mut command).args(["-v", "error", "-select_streams", "v:0"]);
+    command.args(frames.flag());
+    command.args(["-show_entries", &entries, "-of", "json", "-i", path]);
     let output = run(command, &format!("ffprobe for {path:?}")).await?;
     // ffprobe can report decoding errors but still exit successfully.
     if !output.stderr.is_empty() {
@@ -428,10 +427,10 @@ async fn probe(path: &str, count: Count) -> Result<VideoInfo, String> {
             tail(&output.stderr)
         ));
     }
-    parse_probe(&output.stdout, count).map_err(|e| format!("invalid video {path:?}: {e}"))
+    parse_probe(&output.stdout, frames).map_err(|e| format!("invalid video {path:?}: {e}"))
 }
 
-fn parse_probe(bytes: &[u8], count: Count) -> Result<VideoInfo, String> {
+fn parse_probe(bytes: &[u8], frames: Frames) -> Result<VideoInfo, String> {
     let json: Value = serde_json::from_slice(bytes).map_err(|e| format!("ffprobe JSON: {e}"))?;
     let streams = json["streams"]
         .as_array()
@@ -451,7 +450,10 @@ fn parse_probe(bytes: &[u8], count: Count) -> Result<VideoInfo, String> {
     Ok(VideoInfo {
         width: integer("width")?,
         height: integer("height")?,
-        frames: integer(count.key())?,
+        frames: match frames {
+            Frames::Known(frames) => frames,
+            Frames::CountPackets => integer(PACKET_COUNT_KEY)?,
+        },
         primaries: text("color_primaries"),
         transfer: text("color_transfer"),
         matrix: text("color_space"),
@@ -605,16 +607,22 @@ mod tests {
     }
 
     fn info() -> VideoInfo {
-        parse_probe(br#"{"streams":[{"width":64,"height":48,"nb_read_frames":"3","avg_frame_rate":"24/1","color_primaries":"bt709","color_transfer":"bt709","color_space":"bt709","color_range":"tv"}]}"#, Count::Decoded).unwrap()
+        parse_probe(br#"{"streams":[{"width":64,"height":48,"nb_read_frames":"3","avg_frame_rate":"24/1","color_primaries":"bt709","color_transfer":"bt709","color_space":"bt709","color_range":"tv"}]}"#, Frames::Known(3)).unwrap()
     }
 
     #[test]
-    fn trials_count_packets_without_decoding() {
+    fn frame_counts_need_no_decoding() {
         let packets = br#"{"streams":[{"width":64,"height":48,"nb_read_packets":"3","avg_frame_rate":"24/1"}]}"#;
-        assert_eq!(parse_probe(packets, Count::Packets).unwrap().frames, 3);
-        assert!(parse_probe(packets, Count::Decoded).is_err());
-        assert_eq!(Count::Packets.flag(), "-count_packets");
-        assert_eq!(Count::Decoded.flag(), "-count_frames");
+        assert_eq!(
+            parse_probe(packets, Frames::CountPackets).unwrap().frames,
+            3
+        );
+        // The reference's count comes from its writer, not from ffprobe.
+        let headers = br#"{"streams":[{"width":64,"height":48,"avg_frame_rate":"24/1"}]}"#;
+        assert!(parse_probe(headers, Frames::CountPackets).is_err());
+        assert_eq!(parse_probe(headers, Frames::Known(5)).unwrap().frames, 5);
+        assert_eq!(Frames::CountPackets.flag(), Some("-count_packets"));
+        assert_eq!(Frames::Known(5).flag(), None);
     }
 
     #[test]
@@ -882,9 +890,9 @@ mod tests {
         for text in [
             b"{}".as_slice(),
             br#"{"streams":[]}"#,
-            br#"{"streams":[{"nb_read_frames":"N/A"}]}"#,
+            br#"{"streams":[{"nb_read_packets":"N/A"}]}"#,
         ] {
-            assert!(parse_probe(text, Count::Decoded).is_err());
+            assert!(parse_probe(text, Frames::CountPackets).is_err());
         }
     }
 
@@ -925,7 +933,7 @@ mod tests {
     async fn invalid_config_fails_before_reference_probe() {
         let mut c = config(MetricKind::Vmaf);
         c.target = f64::NAN;
-        let error = c.prepare_reference("does-not-exist").await.unwrap_err();
+        let error = c.prepare_reference("does-not-exist", 3).await.unwrap_err();
         assert!(error.contains("metric target must be finite"));
         let prepared = PreparedReference {
             path: "unused".into(),
@@ -938,10 +946,19 @@ mod tests {
         assert!(error.contains("metric target must be finite"));
     }
 
+    #[tokio::test]
+    async fn empty_reference_fails_before_probe() {
+        let error = config(MetricKind::Vmaf)
+            .prepare_reference("does-not-exist", 0)
+            .await
+            .unwrap_err();
+        assert!(error.contains("has no frames"), "{error}");
+    }
+
     #[test]
     fn probe_parses_fields_and_reports_invalid_ones() {
         let data = br#"{"streams":[{"width":"64","height":48,"nb_read_packets":3}]}"#;
-        let video = parse_probe(data, Count::Packets).unwrap();
+        let video = parse_probe(data, Frames::CountPackets).unwrap();
         assert_eq!((video.width, video.height, video.frames), (64, 48, 3));
         assert_eq!(video.primaries, "unknown");
         assert_eq!(video.transfer, "unknown");
@@ -953,19 +970,19 @@ mod tests {
             (r#"{"streams":{}}"#, "no streams array"),
             (r#"{"streams":[{},{}]}"#, "exactly one"),
             (
-                r#"{"streams":[{"width":0,"height":48,"nb_read_frames":3,"avg_frame_rate":"24/1"}]}"#,
+                r#"{"streams":[{"width":0,"height":48,"nb_read_packets":3,"avg_frame_rate":"24/1"}]}"#,
                 "missing/zero width",
             ),
             (
-                r#"{"streams":[{"width":64,"height":"0","nb_read_frames":3,"avg_frame_rate":"24/1"}]}"#,
+                r#"{"streams":[{"width":64,"height":"0","nb_read_packets":3,"avg_frame_rate":"24/1"}]}"#,
                 "missing/zero height",
             ),
             (
-                r#"{"streams":[{"width":64,"height":48,"nb_read_frames":"N/A","avg_frame_rate":"24/1"}]}"#,
-                "missing/zero nb_read_frames",
+                r#"{"streams":[{"width":64,"height":48,"nb_read_packets":"N/A","avg_frame_rate":"24/1"}]}"#,
+                "missing/zero nb_read_packets",
             ),
         ] {
-            let error = parse_probe(json.as_bytes(), Count::Decoded).unwrap_err();
+            let error = parse_probe(json.as_bytes(), Frames::CountPackets).unwrap_err();
             assert!(error.contains(message), "{json}: {error}");
         }
     }
@@ -1172,7 +1189,7 @@ printf '[%s]' "${out%, }" > "$json"
         if scenario == "vship_gpu" {
             c.gpu = 2;
         }
-        let prepared = c.prepare_reference("ref.mkv").await;
+        let prepared = c.prepare_reference("ref.mkv", 3).await;
         let expected_prepare_error = match scenario {
             "probe_failure" => Some("probe failed"),
             "probe_stderr" => Some("could not cleanly read"),
@@ -1297,7 +1314,7 @@ printf '[%s]' "${out%, }" > "$json"
         let degraded_dir = dir.join("degraded");
         let short_dir = dir.join("short");
         let c = config(kind);
-        let prepared = c.prepare_reference(reference).await;
+        let prepared = c.prepare_reference(reference, 8).await;
         let (identical, different, mismatch) = match &prepared {
             Ok(prepared) => tokio::join!(
                 c.evaluate(prepared, reference, &same_dir),

@@ -5,12 +5,12 @@ Sav1n is designed to run a VapourSynth script once per input, even when a scene 
 ## From input to output
 
 1. Sav1n uses `ffprobe` to inspect streams and `ffmpeg` to encode audio to Opus at 42 kbit/s per channel. Non-video streams are mapped; subtitles are copied unless the input path ends with lowercase `mp4`, in which case they are converted to SRT.
-2. `vspipe` runs the script and emits Y4M frames and optional timecodes. An AOM first pass supplies statistics for scene detection.
+2. `vspipe` runs the script and emits Y4M frames and optional timecodes. An AOM first pass supplies statistics for scene detection. Both run under `nice -20`, which lowers them to the lowest scheduling priority (niceness 19), so they yield the CPU to encoders and metrics when it is fully used.
 3. Each processed scene is stored as lossless FFV1 in Matroska. Sav1n decodes it back to Y4M for trial and final encodes, rather than running the script again.
 4. A [quality search](quality-metrics.md) tries CQ/CRF values for each scene. VP9 and AV1 use a two-pass encoder flow; x265 uses single-pass CRF. Trials and metric artifacts have isolated `{scene}.probe-{cq}` workspaces.
 5. The selected value is used to encode the final scene at the configured final speed. `mkvmerge` concatenates the scenes with the audio track and optional timestamps into the final Matroska file.
 
-Temporary scene and trial files require additional disk space. On SIGINT or SIGTERM, Sav1n stops child processes, allows a short grace period, and removes tracked temporary folders. Abrupt termination can leave these folders behind; check them before removing them manually.
+Temporary scene and trial files require additional disk space. On SIGINT or SIGTERM, Sav1n stops child processes, allows a short grace period, and removes tracked temporary folders. A failure in any part of the pipeline, such as a metric error or a crashed encoder, prints its error and then shuts down the same way, exiting with status 1; the remaining scenes and files are not encoded. Abrupt termination can leave these folders behind; check them before removing them manually.
 
 ## Implementation overview
 

@@ -10,7 +10,7 @@ Each scene starts with two parallel probes, normally at 20 and 40. Once at least
 
 A scene log reports `converged` and `target met` independently. An unreachable target can report `converged: true` while `target met` is false; exhausting the budget can leave `converged: false` even when a sampled value meets the target. A nonzero tolerance allows the search to stop on a qualifying score close to the target; zero asks it to resolve the CQ bracket within the evaluation budget. The final scene is encoded again using the selected CQ and final encoder speed, and its quality is not separately measured.
 
-Reference and trial dimensions and frame counts must match. Sav1n counts decoded reference frames and trial video packets before scoring and stops on a mismatch. VMAF pairs frames by index rather than rounded Matroska timestamps; Vship also compares frames by index. Metric errors or non-finite scores abort the encode. Multiple simultaneous Vship trials can also increase GPU memory use.
+Reference and trial dimensions and frame counts must match. Before scoring, Sav1n compares the number of frames it wrote to the reference scene with the trial's demuxed video packets and stops on a mismatch; the reference is not decoded just to count its frames. VMAF pairs frames by index rather than rounded Matroska timestamps; Vship also compares frames by index. Metric errors or non-finite scores immediately abort the encode. Multiple simultaneous Vship trials can also increase GPU memory use.
 
 ## Metrics
 

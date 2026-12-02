@@ -1,12 +1,15 @@
 use std::collections::HashSet;
+use std::future::Future;
 use std::io;
 use std::ops::{Deref, DerefMut};
 use std::path::{Path, PathBuf};
 use std::process::{ExitStatus, Output};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{LazyLock, Mutex};
+use std::sync::{Arc, LazyLock, Mutex};
 use std::time::Duration;
 use tokio::process::{Child, Command};
+use tokio::sync::Notify;
+use tokio::task::JoinError;
 
 const GRACEFUL_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -25,14 +28,14 @@ impl TrackedChild {
         #[cfg(unix)]
         command.process_group(0);
         command.kill_on_drop(true);
+        let mut children = ACTIVE_CHILDREN.lock().unwrap();
+        if is_shutting_down() {
+            return Err(io::Error::other("shutdown in progress"));
+        }
         let child = command.spawn()?;
         let pid = child.id();
         if let Some(pid) = pid {
-            ACTIVE_CHILDREN.lock().unwrap().insert(pid);
-            if is_shutting_down() {
-                #[cfg(unix)]
-                signal_process(pid, libc::SIGTERM);
-            }
+            children.insert(pid);
         }
         Ok(TrackedChild {
             child: Some(child),
@@ -86,21 +89,39 @@ impl Drop for TrackedChild {
     }
 }
 
-pub fn install() {
+pub async fn run(pipeline: impl Future<Output = Result<(), JoinError>> + Send + 'static) {
+    let panicked = Arc::new(Notify::new());
     let default_hook = std::panic::take_hook();
-    std::panic::set_hook(Box::new(move |info| {
-        if !is_shutting_down() {
-            default_hook(info);
+    std::panic::set_hook(Box::new({
+        let panicked = panicked.clone();
+        move |info| {
+            if !is_shutting_down() {
+                default_hook(info);
+                panicked.notify_one();
+            }
         }
     }));
 
-    tokio::spawn(async move {
-        let (name, exit_code) = wait_for_signal().await;
-        shut_down(name, exit_code).await;
-    });
+    let (signal, exit_code) = tokio::select! {
+        biased;
+        _ = panicked.notified() => (None, 1),
+        (name, code) = wait_for_signal() => (Some(name), code),
+        result = async { tokio::spawn(pipeline).await } => match result {
+            Ok(Ok(())) => return,
+            Ok(Err(_)) | Err(_) => (None, 1),
+        },
+    };
+
+    begin_shutdown();
+    if let Some(name) = signal {
+        eprintln!("Received {name}, stopping encoders and cleaning up temporary files");
+    } else {
+        eprintln!("Stopping encoders and cleaning up temporary files");
+    }
+    stop_and_exit(exit_code).await;
 }
 
-pub fn is_shutting_down() -> bool {
+fn is_shutting_down() -> bool {
     SHUTTING_DOWN.load(Ordering::SeqCst)
 }
 
@@ -138,40 +159,11 @@ async fn wait_for_signal() -> (&'static str, i32) {
     }
 }
 
-async fn shut_down(name: &str, exit_code: i32) -> ! {
-    if !begin_shutdown() {
-        eprintln!("Received {name}, still stopping encoders and cleaning up temporary files");
-        wait_for_exit().await
-    }
-    eprintln!("Received {name}, stopping encoders and cleaning up temporary files");
-    stop_and_exit(exit_code).await
-}
-
-/// Exit after a fatal error, stopping child processes and removing temporary
-/// folders as for a signal. Later panics from the tasks being torn down are
-/// not printed, so the original error stays the last one reported.
-pub async fn fail(exit_code: i32) -> ! {
-    if !begin_shutdown() {
-        wait_for_exit().await
-    }
-    eprintln!("Stopping encoders and cleaning up temporary files");
-    stop_and_exit(exit_code).await
-}
-
-/// Mark the program as shutting down. Only the first caller gets true; it
-/// alone cleans up and picks the exit code.
-fn begin_shutdown() -> bool {
+fn begin_shutdown() {
     // Holding the lock keeps track_temp_dir from adding a folder after the
     // flag is set.
     let _guard = TEMP_DIRS.lock().unwrap();
-    !SHUTTING_DOWN.swap(true, Ordering::SeqCst)
-}
-
-/// Wait while another caller finishes cleaning up; it ends the process.
-async fn wait_for_exit() -> ! {
-    loop {
-        std::future::pending::<()>().await;
-    }
+    SHUTTING_DOWN.store(true, Ordering::SeqCst);
 }
 
 async fn stop_and_exit(exit_code: i32) -> ! {
@@ -265,6 +257,74 @@ mod tests {
         assert!(output.status.success());
         // Other tests can have their own tracked children running concurrently.
         assert!(!active_children().contains(&pid));
+    }
+
+    /// A panicking task must end the program even while other tasks wait on
+    /// it forever. The panic hook is process-wide, so this runs in a child
+    /// copy of the test binary.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn panic_or_sigterm_stops_the_program() {
+        const CHILD: &str = "SAV1N_SHUTDOWN_CHILD";
+        const MODE: &str = "SAV1N_SHUTDOWN_MODE";
+        if let Some(dir) = std::env::var_os(CHILD) {
+            run(async move {
+                assert!(track_temp_dir(PathBuf::from(dir)));
+                match std::env::var(MODE).unwrap().as_str() {
+                    "pipeline" => panic!("simulated pipeline failure"),
+                    "task" => {
+                        tokio::spawn(async { panic!("simulated task failure") });
+                    }
+                    "signal" => assert_eq!(unsafe { libc::raise(libc::SIGTERM) }, 0),
+                    _ => unreachable!(),
+                }
+                // Like a pipeline stage waiting on the task that just failed.
+                std::future::pending().await
+            })
+            .await;
+            return;
+        }
+
+        for (mode, status, message) in [
+            ("pipeline", 1, "simulated pipeline failure"),
+            ("task", 1, "simulated task failure"),
+            ("signal", 143, "Received SIGTERM"),
+        ] {
+            assert_shutdown(CHILD, MODE, mode, status, message).await;
+        }
+    }
+
+    #[cfg(unix)]
+    async fn assert_shutdown(
+        child_env: &str,
+        mode_env: &str,
+        mode: &str,
+        status: i32,
+        message: &str,
+    ) {
+        let dir = std::env::temp_dir().join(format!("sav1n-exit-{}-{mode}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let mut command = Command::new(std::env::current_exe().unwrap());
+        command
+            .args([
+                "shutdown::tests::panic_or_sigterm_stops_the_program",
+                "--exact",
+                "--nocapture",
+            ])
+            .env(child_env, &dir)
+            .env(mode_env, mode)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::piped())
+            .kill_on_drop(true);
+        let output = tokio::time::timeout(Duration::from_secs(30), command.output()).await;
+        let exists = dir.exists();
+        let _ = std::fs::remove_dir_all(&dir);
+        let output = output.expect("shutdown left the program running").unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(status), "{stderr}");
+        assert!(stderr.contains(message), "{stderr}");
+        assert!(!exists, "temporary folder was not removed");
     }
 
     #[tokio::test]

@@ -11,7 +11,7 @@ docker run --rm -v "$(pwd):/video" -it cogman/sav1n:latest \
   -i input.mkv -v script.vpy
 ```
 
-The image runs as an unprivileged user with UID and GID `1000` by default. Sav1n invokes `nice -20` for `vspipe` and scene detection; without permission to raise scheduling priority, `nice` warns and runs the commands without the requested priority. Make the mounted directory writable by that user, or match your host user at runtime:
+The image runs as an unprivileged user with UID and GID `1000` by default. Make the mounted directory writable by that user, or match your host user at runtime:
 
 ```bash
 docker run --rm --user "$(id -u):$(id -g)" -v "$(pwd):/video" -it \
