@@ -45,7 +45,7 @@ impl VideoHeader {
         let ctype = self.color_space_type.as_ref().unwrap_or(&C420p10);
         let pixels: usize = (self.width * self.height) as usize;
         match ctype {
-            ColorSpaceType::C410 => (pixels * 5) / 4,
+            ColorSpaceType::C410 => (pixels * 9) / 8,
             ColorSpaceType::C411 => (pixels * 3) / 2, // 12 stored bits per pixel
             ColorSpaceType::C420p10 => pixels * 3,    // 10-bit samples in 16-bit words
             ColorSpaceType::C420 => (pixels * 3) / 2, // 12 stored bits per pixel
@@ -160,6 +160,7 @@ mod tests {
     async fn documented_colorspaces_and_default_frame_size() {
         let reference = include_str!("../docs/reference/cli.md");
         for (tag, expected_size) in [
+            ("410", 18),
             ("411", 24),
             ("420", 24),
             ("420p10", 48),

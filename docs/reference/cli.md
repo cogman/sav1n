@@ -24,7 +24,7 @@ Run `sav1n --help` for the built-in help. Input arguments can be file paths or g
 
 ## Y4M input from the script
 
-Sav1n's Y4M header parser accepts `C410`, `C411`, `C420`, `C420p10`, `C422`, `C440`, and `C444`. If the colorspace tag is omitted, its frame sizing defaults to `C420p10`; unsupported tags are rejected. Each frame must start with exactly `FRAME` followed by a newline, without per-frame tags. Parser acceptance alone does not guarantee that the downstream FFmpeg and selected encoder support a format. In particular, the C410 frame-size calculation does not match standard 4:1:0 geometry, so avoid C410 input.
+Sav1n's Y4M header parser accepts `C410`, `C411`, `C420`, `C420p10`, `C422`, `C440`, and `C444`. If the colorspace tag is omitted, its frame sizing defaults to `C420p10`; unsupported tags are rejected. Each frame must start with exactly `FRAME` followed by a newline, without per-frame tags. Parser acceptance alone does not guarantee that the downstream FFmpeg and selected encoder support a format.
 
 ## Encoder speeds
 
