@@ -1,3 +1,4 @@
+use crate::color_tags::ColorTags;
 use tokio::process::Command;
 
 pub trait Encoder {
@@ -5,6 +6,8 @@ pub trait Encoder {
     fn second_pass(&self, options: EncoderOptions) -> Command;
     fn container_format(&self) -> &'static str;
     fn max_cq(&self) -> u32;
+    /// The subset of `color` the encoder writes into its bitstream.
+    fn signalled_color(&self, color: &ColorTags) -> ColorTags;
 }
 
 pub struct EncoderOptions<'t> {
@@ -14,6 +17,7 @@ pub struct EncoderOptions<'t> {
     pub log_file: &'t str,
     pub input: &'t str,
     pub output: &'t str,
+    pub color: ColorTags,
 }
 
 impl Default for EncoderOptions<'_> {
@@ -25,6 +29,7 @@ impl Default for EncoderOptions<'_> {
             log_file: "",
             input: "",
             output: "",
+            color: ColorTags::default(),
         }
     }
 }

@@ -1,5 +1,6 @@
 mod aom_firstpass;
 mod av1_encoder;
+mod color_tags;
 mod cq_search;
 mod encoder;
 mod frame;
@@ -11,6 +12,7 @@ mod vp9_encoder;
 mod x265_encoder;
 
 use crate::aom_firstpass::aom::AomFirstpass;
+use crate::color_tags::ColorTags;
 use crate::frame::Frame;
 use crate::frame::Status::Processing;
 use crate::frame_buffer::FrameBuffer;
@@ -218,6 +220,7 @@ async fn compress_file(
     }
 
     let audio_processing = encode_audio(i.clone(), active_encoders.clone(), tmp_folder.clone());
+    let mut color_tags = probe_color_tags(&i).await;
 
     let mut vspipe = start_vspipe(i.clone().as_str(), vpy.as_str(), tmp_folder.clone());
     let vspipe_output = vspipe.stdout.take().unwrap();
@@ -235,6 +238,8 @@ async fn compress_file(
         }
     };
 
+    color_tags.range = header.color_range().map(str::to_string);
+    let color_tags = encoder.signalled_color(&color_tags);
     let buffer = Arc::new(FrameBuffer::new(129, header.clone()));
 
     let delayed_aom = analyzed_aom_frames.clone();
@@ -260,6 +265,7 @@ async fn compress_file(
         trial_cpu_used,
         tmp_folder.clone(),
         encoder,
+        color_tags,
     );
 
     let aom_first_pass_scene = aom_firstpass_for_scene_detection(
@@ -410,6 +416,34 @@ fn encode_audio(i: String, permits: Arc<Semaphore>, tmp_folder: String) -> JoinH
     task::spawn(audio)
 }
 
+async fn probe_color_tags(input: &str) -> ColorTags {
+    let mut ffprobe = Command::new("ffprobe");
+    ffprobe
+        .stdout(Stdio::piped())
+        .args(["-v", "error"])
+        .args(["-select_streams", "v:0"])
+        .args([
+            "-show_entries",
+            "stream=color_primaries,color_transfer,color_space",
+        ])
+        .args(["-print_format", "json"])
+        .arg(input);
+    #[cfg(test)]
+    configure_test_pipeline_command(&mut ffprobe);
+    let output = TrackedChild::spawn(ffprobe)
+        .unwrap()
+        .wait_with_output()
+        .await
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "ffprobe failed for {input}: {}",
+        output.status
+    );
+    let probe: Value = serde_json::from_slice(&output.stdout).unwrap();
+    ColorTags::from_ffprobe_json(&probe)
+}
+
 fn audio_encode_command(input: &str, streams: &[Value], tmp_folder: &str) -> Command {
     let mut audio_encode = Command::new("ffmpeg");
     let subtitles = if input.ends_with("mp4") {
@@ -467,16 +501,18 @@ fn process(
     trial_cpu_used: u32,
     tmp_folder: String,
     encoder: Arc<dyn Encoder + Send + Sync>,
+    color: ColorTags,
 ) -> JoinHandle<u32> {
     task::spawn(async move {
         let header = Arc::new(header);
         let mut scene: u32 = 0;
-        let mut file = create_scene_file(&tmp_folder, scene, header.clone()).await;
+        let mut file = create_scene_file(&tmp_folder, scene, header.clone(), &color).await;
         let prior_cq_values: Arc<Mutex<Vec<u32>>> = Arc::new(Mutex::new(Vec::new()));
         let mut inflight_scenes = vec![];
         while let Some(stat) = stats_rx.recv().await {
             if stat.is_keyframe {
-                let next_file = create_scene_file(&tmp_folder, scene + 1, header.clone()).await;
+                let next_file =
+                    create_scene_file(&tmp_folder, scene + 1, header.clone(), &color).await;
                 inflight_scenes.push(
                     compress_scene(
                         scene,
@@ -488,6 +524,7 @@ fn process(
                         trial_cpu_used,
                         tmp_folder.clone(),
                         encoder.clone(),
+                        color.clone(),
                     )
                     .await,
                 );
@@ -514,6 +551,7 @@ fn process(
                 trial_cpu_used,
                 tmp_folder.clone(),
                 encoder,
+                color.clone(),
             )
             .await,
         );
@@ -596,7 +634,7 @@ where
     }
 }
 
-fn ffv1_scene_command(path: &str) -> Command {
+fn ffv1_scene_command(path: &str, color: &ColorTags) -> Command {
     let mut command = Command::new("ffmpeg");
     command
         .arg("-nostdin")
@@ -606,7 +644,11 @@ fn ffv1_scene_command(path: &str) -> Command {
         .arg("-f")
         .arg("yuv4mpegpipe")
         .arg("-i")
-        .arg("pipe:0")
+        .arg("pipe:0");
+    for arg in color.ffmpeg_args() {
+        command.arg(arg);
+    }
+    command
         .arg("-c:v")
         .arg("ffv1")
         .arg("-f")
@@ -645,9 +687,14 @@ fn start_ffv1_decoder(path: &str) -> TrackedChild {
     TrackedChild::spawn(ffv1_decoder_command(path)).expect("failed to start ffmpeg decoder")
 }
 
-async fn create_scene_file(tmp_folder: &str, scene: u32, header: Arc<VideoHeader>) -> SceneWriter {
+async fn create_scene_file(
+    tmp_folder: &str,
+    scene: u32,
+    header: Arc<VideoHeader>,
+    color: &ColorTags,
+) -> SceneWriter {
     let path = format!("{}/{:06}.mkv", tmp_folder, scene);
-    let mut child = TrackedChild::spawn(ffv1_scene_command(&path)).unwrap();
+    let mut child = TrackedChild::spawn(ffv1_scene_command(&path, color)).unwrap();
     let mut input = child.stdin.take().unwrap();
     input.write_all(&header.as_bytes).await.unwrap();
     SceneWriter {
@@ -689,13 +736,14 @@ async fn compress_scene(
     trial_cpu_used: u32,
     tmp_folder: String,
     encoder: Arc<dyn Encoder + Send + Sync>,
+    color: ColorTags,
 ) -> JoinHandle<()> {
     let mut permits = encoding_scenes.acquire_many_owned(2).await.unwrap();
     let scene = async move {
         let frames = scene_file.wait().await;
         let first_pass = async {
             if let Some(mut first_pass) =
-                first_pass(scene_number, tmp_folder.clone(), encoder.clone()).await
+                first_pass(scene_number, tmp_folder.clone(), encoder.clone(), &color).await
             {
                 first_pass.wait().await;
             }
@@ -728,6 +776,7 @@ async fn compress_scene(
                 encoder.clone(),
                 metric.clone(),
                 reference.clone(),
+                &color,
             ),
             evaluate_trial(
                 scene_number,
@@ -738,6 +787,7 @@ async fn compress_scene(
                 encoder.clone(),
                 metric.clone(),
                 reference.clone(),
+                &color,
             ),
         );
 
@@ -752,6 +802,7 @@ async fn compress_scene(
         let search_encoder = encoder.clone();
         let search_metric = metric.clone();
         let search_reference = reference.clone();
+        let search_color = color.clone();
         let outcome = cq_search::search(
             &config,
             &[
@@ -769,6 +820,7 @@ async fn compress_scene(
                 let encoder = search_encoder.clone();
                 let metric = search_metric.clone();
                 let reference = search_reference.clone();
+                let color = search_color.clone();
                 async move {
                     evaluate_trial(
                         scene_number,
@@ -779,6 +831,7 @@ async fn compress_scene(
                         encoder,
                         metric,
                         reference,
+                        &color,
                     )
                     .await
                 }
@@ -823,6 +876,7 @@ async fn compress_scene(
             cpu_used,
             tmp_folder.clone(),
             encoder.clone(),
+            &color,
         )
         .await;
         second.wait().await;
@@ -839,6 +893,7 @@ async fn first_pass(
     scene_number: u32,
     tmp_folder: String,
     encoder: Arc<dyn Encoder + Send + Sync>,
+    color: &ColorTags,
 ) -> Option<EncodingProcess> {
     let scene_str = format!("{}/{:06}", tmp_folder, scene_number);
     let scene_path = format!("{}.mkv", scene_str);
@@ -846,6 +901,7 @@ async fn first_pass(
         log_file: format!("{}.log", scene_str).as_str(),
         input: "-",
         output: "/dev/null",
+        color: color.clone(),
         ..Default::default()
     })?;
     let mut decoder = start_ffv1_decoder(&scene_path);
@@ -863,6 +919,7 @@ async fn second_pass(
     cpu_used: u32,
     tmp_folder: String,
     encoder: Arc<dyn Encoder + Send + Sync>,
+    color: &ColorTags,
 ) -> EncodingProcess {
     let scene_str = format!("{}/{:06}", tmp_folder, scene_number);
     let scene_path = format!("{}.mkv", scene_str);
@@ -872,6 +929,7 @@ async fn second_pass(
         log_file: format!("{}.log", scene_str).as_str(),
         input: "-",
         output: format!("{}.{}", scene_str, encoder.container_format()).as_str(),
+        color: color.clone(),
         ..Default::default()
     });
     let mut decoder = start_ffv1_decoder(&scene_path);
@@ -933,6 +991,7 @@ async fn evaluate_trial(
     encoder: Arc<dyn Encoder + Send + Sync>,
     metric: Arc<MetricConfig>,
     reference: Arc<PreparedReference>,
+    color: &ColorTags,
 ) -> f64 {
     let scene_str = format!("{}/{:06}", tmp_folder, scene_number);
     let scene_path = format!("{}.mkv", scene_str);
@@ -949,6 +1008,7 @@ async fn evaluate_trial(
             log_file: format!("{}.log", scene_str).as_str(),
             output: trial_path.to_str().unwrap(),
             input: "-",
+            color: color.clone(),
         });
         let mut decoder = TrackedChild::spawn(ffv1_decoder_command(&scene_path))
             .map_err(|error| format!("failed to start trial reference decoder: {error}"))?;
@@ -1371,6 +1431,9 @@ mod tests {
             fn max_cq(&self) -> u32 {
                 self.0.max_cq()
             }
+            fn signalled_color(&self, color: &ColorTags) -> ColorTags {
+                self.0.signalled_color(color)
+            }
         }
         let root =
             std::env::temp_dir().join(format!("sav1n-real-alignment-{}", std::process::id()));
@@ -1399,7 +1462,8 @@ mod tests {
         let header = Arc::new(header);
         // The second scene is deliberately shifted by one frame, with equal count.
         for scene in 0..2 {
-            let mut writer = create_scene_file(&dir, scene, header.clone()).await;
+            let mut writer =
+                create_scene_file(&dir, scene, header.clone(), &ColorTags::default()).await;
             for number in 0..64 {
                 let frame = buffer
                     .get_frame((number + scene as u64) % 64)
@@ -1423,7 +1487,7 @@ mod tests {
             Arc::new(Vp9Encoder {}),
         ] {
             let encoder: Arc<dyn Encoder + Send + Sync> = Arc::new(Lossless(encoder));
-            first_pass(0, dir.clone(), encoder.clone())
+            first_pass(0, dir.clone(), encoder.clone(), &ColorTags::default())
                 .await
                 .unwrap()
                 .wait()
@@ -1437,6 +1501,7 @@ mod tests {
                 encoder,
                 metric.clone(),
                 reference.clone(),
+                &ColorTags::default(),
             )
             .await;
             // Allow tiny reconstruction/conversion differences, not temporal
@@ -1477,6 +1542,38 @@ mod tests {
             let path = root.join(name);
             std::fs::write(&path, script).unwrap();
             std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+
+        #[tokio::test]
+        async fn probe_color_tags_reads_the_input_stream() {
+            let root = TestDir(
+                std::env::temp_dir().join(format!("sav1n mock color tags {}", std::process::id())),
+            );
+            std::fs::create_dir(&root.0).unwrap();
+            executable(
+                &root.0,
+                "ffprobe",
+                r##"#!/bin/sh
+printf 'probe %s\n' "$*" >> "$MOCK_SCENARIO/calls"
+printf '%s\n' '{"streams":[{"color_primaries":"bt2020","color_transfer":"smpte2084","color_space":"bt2020nc","color_range":"pc"}]}'
+"##,
+            );
+            let dir = root.0.to_str().unwrap().to_owned();
+            let tags = TEST_PIPELINE_ENV
+                .scope((root.0.clone(), dir), async {
+                    probe_color_tags("input.mkv").await
+                })
+                .await;
+            assert_eq!(tags.primaries.as_deref(), Some("bt2020"));
+            assert_eq!(tags.transfer.as_deref(), Some("smpte2084"));
+            assert_eq!(tags.matrix.as_deref(), Some("bt2020nc"));
+            assert_eq!(tags.range, None);
+            let calls = std::fs::read_to_string(root.0.join("calls")).unwrap();
+            assert!(calls.contains("-select_streams v:0"), "{calls}");
+            assert!(
+                calls.contains("stream=color_primaries,color_transfer,color_space "),
+                "{calls}"
+            );
         }
 
         #[tokio::test]
@@ -1733,7 +1830,9 @@ printf '[[0, 0, 1], [0, 0, 2], [0, 0, 3]]' > "$json"
                             buffer.read_in_frame(&mut reader).await.unwrap(),
                             frame::Status::Completed
                         );
-                        let mut writer = create_scene_file(&dir, 7, Arc::new(header)).await;
+                        let mut writer =
+                            create_scene_file(&dir, 7, Arc::new(header), &ColorTags::default())
+                                .await;
                         for number in 0..3 {
                             let frame = buffer.get_frame(number).await.unwrap();
                             writer = write_scene_frame(writer, frame).await;
@@ -1748,9 +1847,18 @@ printf '[[0, 0, 1], [0, 0, 2], [0, 0, 3]]' > "$json"
                             first_pass: false,
                             fail: false,
                         });
-                        let score =
-                            evaluate_trial(7, 30, 3, 2, dir.clone(), encoder, butter, reference)
-                                .await;
+                        let score = evaluate_trial(
+                            7,
+                            30,
+                            3,
+                            2,
+                            dir.clone(),
+                            encoder,
+                            butter,
+                            reference,
+                            &ColorTags::default(),
+                        )
+                        .await;
                         // Per-frame distances 1, 2, 3 have native mean 2;
                         // Butteraugli search scores are negated.
                         assert_eq!(score, -2.0);
@@ -1798,6 +1906,9 @@ printf '[[0, 0, 1], [0, 0, 2], [0, 0, 3]]' > "$json"
             fn max_cq(&self) -> u32 {
                 50
             }
+            fn signalled_color(&self, color: &ColorTags) -> ColorTags {
+                color.clone()
+            }
         }
 
         fn metric(kind: MetricKind) -> Arc<MetricConfig> {
@@ -1830,7 +1941,13 @@ printf '[[0, 0, 1], [0, 0, 2], [0, 0, 3]]' > "$json"
                 as_bytes: b"YUV4MPEG2 W64 H48 F24:1 C420\n".to_vec(),
                 ..VideoHeader::new()
             });
-            let writer = create_scene_file(&dir, 1, header.clone()).await;
+            let color = ColorTags {
+                primaries: Some("bt709".into()),
+                transfer: Some("bt709".into()),
+                matrix: Some("bt709".into()),
+                range: Some("limited".into()),
+            };
+            let writer = create_scene_file(&dir, 1, header.clone(), &color).await;
             let writer = write_scene_frame(writer, Arc::new(Frame::new(8, 0))).await;
             let permits = Arc::new(Semaphore::new(2));
             let prior = Arc::new(Mutex::new(vec![10, 12, 14, 16, 18, 20, 22, 24, 26, 28]));
@@ -1844,6 +1961,7 @@ printf '[[0, 0, 1], [0, 0, 2], [0, 0, 3]]' > "$json"
                 4,
                 dir.clone(),
                 encoder.clone(),
+                color.clone(),
             )
             .await
             .await
@@ -1874,6 +1992,18 @@ printf '[[0, 0, 1], [0, 0, 2], [0, 0, 3]]' > "$json"
             assert!(log
                 .lines()
                 .any(|line| line.starts_with("encoder second ") && line.contains(" 4 2 ")));
+            let log = std::fs::read_to_string(root.join("calls")).unwrap();
+            let ffmpeg_scene = log
+                .lines()
+                .find(|line| line.starts_with("ffmpeg ") && line.contains("matroska"))
+                .expect("scene writer command should be logged");
+            assert!(
+                ffmpeg_scene.contains(
+                    " -vf setparams=color_primaries=bt709:color_trc=bt709:colorspace=bt709 -color_range limited "
+                ),
+                "{ffmpeg_scene}"
+            );
+
             // The reference is probed once, for headers only; its frame
             // count comes from the scene writer rather than a decode.
             assert_eq!(
@@ -1888,6 +2018,7 @@ printf '[[0, 0, 1], [0, 0, 2], [0, 0, 3]]' > "$json"
             std::fs::write(root.join("000002.mkv"), "reference").unwrap();
             let cvvdp = metric(MetricKind::Cvvdp);
             let reference = Arc::new(prepare_reference(2, &dir, &cvvdp, 1).await);
+            let color = ColorTags::default();
             let (a, b) = tokio::join!(
                 evaluate_trial(
                     2,
@@ -1897,7 +2028,8 @@ printf '[[0, 0, 1], [0, 0, 2], [0, 0, 3]]' > "$json"
                     dir.clone(),
                     encoder.clone(),
                     cvvdp.clone(),
-                    reference.clone()
+                    reference.clone(),
+                    &color
                 ),
                 evaluate_trial(
                     2,
@@ -1907,7 +2039,8 @@ printf '[[0, 0, 1], [0, 0, 2], [0, 0, 3]]' > "$json"
                     dir.clone(),
                     encoder.clone(),
                     cvvdp.clone(),
-                    reference.clone()
+                    reference.clone(),
+                    &color
                 ),
             );
             assert_eq!((a, b), (8.25, 8.25));
@@ -1920,8 +2053,18 @@ printf '[[0, 0, 1], [0, 0, 2], [0, 0, 3]]' > "$json"
             std::fs::write(root.join("000003.mkv"), "reference").unwrap();
             let butter = metric(MetricKind::Butteraugli);
             let reference = Arc::new(prepare_reference(3, &dir, &butter, 1).await);
-            let score =
-                evaluate_trial(3, 30, 3, 2, dir.clone(), encoder.clone(), butter, reference).await;
+            let score = evaluate_trial(
+                3,
+                30,
+                3,
+                2,
+                dir.clone(),
+                encoder.clone(),
+                butter,
+                reference,
+                &ColorTags::default(),
+            )
+            .await;
             assert_eq!(score, -1.25);
             assert!(!root.join("000003.probe-30").exists());
             cleanup(3, dir.clone()).await;
@@ -1930,8 +2073,18 @@ printf '[[0, 0, 1], [0, 0, 2], [0, 0, 3]]' > "$json"
             std::fs::write(root.join("000003.mkv"), "reference").unwrap();
             let ssimu2 = metric(MetricKind::Ssimulacra2);
             let reference = Arc::new(prepare_reference(3, &dir, &ssimu2, 1).await);
-            let score =
-                evaluate_trial(3, 31, 3, 2, dir.clone(), encoder.clone(), ssimu2, reference).await;
+            let score = evaluate_trial(
+                3,
+                31,
+                3,
+                2,
+                dir.clone(),
+                encoder.clone(),
+                ssimu2,
+                reference,
+                &ColorTags::default(),
+            )
+            .await;
             assert_eq!(score, 81.5);
             assert!(!root.join("000003.probe-31").exists());
             cleanup(3, dir.clone()).await;
@@ -1990,6 +2143,7 @@ printf '[[0, 0, 1], [0, 0, 2], [0, 0, 3]]' > "$json"
                         child_encoder,
                         child_metric,
                         child_reference,
+                        &ColorTags::default(),
                     )
                     .await
                 }))
@@ -2010,7 +2164,7 @@ printf '[[0, 0, 1], [0, 0, 2], [0, 0, 3]]' > "$json"
 
             // A failed scene must release both permits rather than block later scenes.
             std::fs::write(root.join("fail-vmaf"), "").unwrap();
-            let writer = create_scene_file(&dir, 5, header).await;
+            let writer = create_scene_file(&dir, 5, header, &ColorTags::default()).await;
             let writer = write_scene_frame(writer, Arc::new(Frame::new(8, 0))).await;
             let error = compress_scene(
                 5,
@@ -2022,6 +2176,7 @@ printf '[[0, 0, 1], [0, 0, 2], [0, 0, 3]]' > "$json"
                 4,
                 dir.clone(),
                 encoder,
+                ColorTags::default(),
             )
             .await
             .await
@@ -2731,8 +2886,46 @@ printf '[[0, 0, 1], [0, 0, 2], [0, 0, 3]]' > "$json"
     }
 
     #[test]
+    fn ffv1_scene_command_carries_color_tags() {
+        let tags = ColorTags {
+            primaries: Some("bt709".into()),
+            transfer: Some("bt709".into()),
+            matrix: Some("bt709".into()),
+            range: Some("limited".into()),
+        };
+        let command = ffv1_scene_command("/tmp/0/000000.mkv", &tags);
+        let args: Vec<_> = command
+            .as_std()
+            .get_args()
+            .map(|arg| arg.to_str().unwrap())
+            .collect();
+        assert_eq!(
+            args,
+            [
+                "-nostdin",
+                "-y",
+                "-loglevel",
+                "error",
+                "-f",
+                "yuv4mpegpipe",
+                "-i",
+                "pipe:0",
+                "-vf",
+                "setparams=color_primaries=bt709:color_trc=bt709:colorspace=bt709",
+                "-color_range",
+                "limited",
+                "-c:v",
+                "ffv1",
+                "-f",
+                "matroska",
+                "/tmp/0/000000.mkv",
+            ]
+        );
+    }
+
+    #[test]
     fn writes_scenes_as_ffv1_matroska() {
-        let command = ffv1_scene_command("/tmp/0/000000.mkv");
+        let command = ffv1_scene_command("/tmp/0/000000.mkv", &ColorTags::default());
         let args: Vec<_> = command
             .as_std()
             .get_args()

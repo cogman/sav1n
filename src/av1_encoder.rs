@@ -1,3 +1,4 @@
+use crate::color_tags::ColorTags;
 use crate::encoder::{Encoder, EncoderOptions};
 use tokio::process::Command;
 
@@ -30,10 +31,11 @@ impl Encoder for Av1Encoder {
             .arg("--deltaq-mode=0")
             .arg(format!("--threads={}", options.threads))
             .arg(format!("--fpf={}", options.log_file))
-            .arg("--end-usage=q")
-            .arg("-o")
-            .arg("/dev/null")
-            .arg(options.input);
+            .arg("--end-usage=q");
+        for arg in options.color.aomenc_args() {
+            c.arg(arg);
+        }
+        c.arg("-o").arg("/dev/null").arg(options.input);
         Some(c)
     }
 
@@ -58,10 +60,11 @@ impl Encoder for Av1Encoder {
             .arg("-b")
             .arg("10")
             .arg("--end-usage=q")
-            .arg("--ivf")
-            .arg("-o")
-            .arg(options.output)
-            .arg(options.input);
+            .arg("--ivf");
+        for arg in options.color.aomenc_args() {
+            c.arg(arg);
+        }
+        c.arg("-o").arg(options.output).arg(options.input);
         c
     }
 
@@ -72,11 +75,16 @@ impl Encoder for Av1Encoder {
     fn max_cq(&self) -> u32 {
         60
     }
+
+    fn signalled_color(&self, color: &ColorTags) -> ColorTags {
+        color.signalled_by_aomenc()
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::color_tags::ColorTags;
 
     fn args(command: &Command) -> Vec<String> {
         command
@@ -84,6 +92,39 @@ mod tests {
             .get_args()
             .map(|arg| arg.to_string_lossy().into_owned())
             .collect()
+    }
+
+    #[test]
+    fn both_passes_carry_color_tags() {
+        let options = || EncoderOptions {
+            cq: 30,
+            cpu_used: 4,
+            threads: 2,
+            log_file: "scene.log",
+            output: "out.ivf",
+            input: "-",
+            color: ColorTags {
+                primaries: Some("smpte170m".into()),
+                transfer: Some("arib-std-b67".into()),
+                matrix: Some("bt2020c".into()),
+                range: Some("limited".into()),
+            },
+        };
+        let encoder = Av1Encoder {};
+        for command in [
+            encoder.first_pass(options()).unwrap(),
+            encoder.second_pass(options()),
+        ] {
+            let args = args(&command);
+            for expected in [
+                "--color-primaries=bt601",
+                "--transfer-characteristics=hlg",
+                "--matrix-coefficients=bt2020cl",
+            ] {
+                assert!(args.contains(&expected.to_string()), "missing {expected}");
+            }
+            assert!(!args.iter().any(|arg| arg.starts_with("--range")));
+        }
     }
 
     #[test]
@@ -95,6 +136,7 @@ mod tests {
             log_file: "scene.log",
             output: "out.ivf",
             input: "-",
+            ..Default::default()
         };
         let encoder = Av1Encoder {};
         for command in [

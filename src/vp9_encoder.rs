@@ -1,3 +1,4 @@
+use crate::color_tags::ColorTags;
 use crate::encoder::{Encoder, EncoderOptions};
 use tokio::process::Command;
 
@@ -18,10 +19,11 @@ impl Encoder for Vp9Encoder {
             .arg("--profile=2")
             .arg(format!("--threads={}", options.threads))
             .arg(format!("--fpf={}", options.log_file))
-            .arg("--end-usage=q")
-            .arg("-o")
-            .arg("/dev/null")
-            .arg(options.input);
+            .arg("--end-usage=q");
+        for arg in options.color.vpxenc_args() {
+            c.arg(arg);
+        }
+        c.arg("-o").arg("/dev/null").arg(options.input);
         Some(c)
     }
 
@@ -45,10 +47,11 @@ impl Encoder for Vp9Encoder {
             .arg("-b")
             .arg("10")
             .arg("--end-usage=q")
-            .arg("--ivf")
-            .arg("-o")
-            .arg(options.output)
-            .arg(options.input);
+            .arg("--ivf");
+        for arg in options.color.vpxenc_args() {
+            c.arg(arg);
+        }
+        c.arg("-o").arg(options.output).arg(options.input);
         c
     }
 
@@ -58,5 +61,52 @@ impl Encoder for Vp9Encoder {
 
     fn max_cq(&self) -> u32 {
         60
+    }
+
+    fn signalled_color(&self, color: &ColorTags) -> ColorTags {
+        color.signalled_by_vpxenc()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::color_tags::ColorTags;
+
+    fn args(command: &Command) -> Vec<String> {
+        command
+            .as_std()
+            .get_args()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect()
+    }
+
+    #[test]
+    fn both_passes_carry_color_space() {
+        let options = || EncoderOptions {
+            cq: 30,
+            cpu_used: 4,
+            threads: 2,
+            log_file: "scene.log",
+            output: "out.ivf",
+            input: "-",
+            color: ColorTags {
+                matrix: Some("bt2020nc".into()),
+                ..ColorTags::default()
+            },
+        };
+        let encoder = Vp9Encoder {};
+        for command in [
+            encoder.first_pass(options()).unwrap(),
+            encoder.second_pass(options()),
+        ] {
+            assert!(args(&command).contains(&"--color-space=bt2020".to_string()));
+        }
+        assert!(args(&encoder.second_pass(EncoderOptions {
+            color: ColorTags::default(),
+            ..options()
+        }))
+        .iter()
+        .all(|arg| !arg.starts_with("--color-space")));
     }
 }

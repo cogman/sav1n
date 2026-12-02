@@ -1,3 +1,4 @@
+use crate::color_tags::ColorTags;
 use crate::encoder::{Encoder, EncoderOptions};
 use tokio::process::Command;
 
@@ -44,10 +45,11 @@ impl Encoder for X265Encoder {
             .arg("10")
             .arg("--no-progress")
             .arg("--log-level")
-            .arg("error")
-            .arg("--output")
-            .arg(options.output)
-            .arg(options.input);
+            .arg("error");
+        for arg in options.color.x265_args() {
+            c.arg(arg);
+        }
+        c.arg("--output").arg(options.output).arg(options.input);
         c
     }
 
@@ -58,11 +60,16 @@ impl Encoder for X265Encoder {
     fn max_cq(&self) -> u32 {
         MAX_CRF
     }
+
+    fn signalled_color(&self, color: &ColorTags) -> ColorTags {
+        color.signalled_by_x265()
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::{preset, X265Encoder};
+    use crate::color_tags::ColorTags;
     use crate::encoder::{Encoder, EncoderOptions};
 
     #[test]
@@ -102,6 +109,34 @@ mod tests {
                 "in.y4m"
             ]
         );
+    }
+
+    #[test]
+    fn passes_color_tags_to_x265() {
+        let command = X265Encoder {}.second_pass(EncoderOptions {
+            output: "out.hevc",
+            input: "in.y4m",
+            color: ColorTags {
+                primaries: Some("bt2020".into()),
+                transfer: Some("smpte2084".into()),
+                matrix: Some("bt2020nc".into()),
+                range: Some("full".into()),
+            },
+            ..Default::default()
+        });
+        let args: Vec<_> = command
+            .as_std()
+            .get_args()
+            .map(|arg| arg.to_str().unwrap().to_string())
+            .collect();
+        for expected in [
+            "--colorprim=bt2020",
+            "--transfer=smpte2084",
+            "--colormatrix=bt2020nc",
+            "--range=full",
+        ] {
+            assert!(args.contains(&expected.to_string()), "missing {expected}");
+        }
     }
 
     #[test]

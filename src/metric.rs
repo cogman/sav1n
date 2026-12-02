@@ -23,11 +23,15 @@
 //!   backend's values differ.
 //! - SSIMULACRA2 is the arithmetic mean of per-frame scores.
 //!
-//! Encoders are not given the reference's color tags. FFVship interprets
-//! untagged video with defaults chosen from the frame height: BT.709 above 650
-//! lines, otherwise BT.470BG (BT.601 matrix, PAL primaries, gamma 2.8). Pairs
-//! that Vship would convert differently, and tags it cannot convert, are
-//! rejected rather than scored (`vship_color`).
+//! Sav1n tags the FFV1 scene references and the encoder commands with the
+//! input's primaries, transfer and matrix and the processed Y4M's range,
+//! limited to what the encoder can signal, so a reference and its trials carry
+//! matching tags. FFVship has no flags for this; it reads tags from the files
+//! it opens. For untagged video FFVship interprets video with defaults chosen
+//! from the frame height: BT.709 above 650 lines, otherwise BT.470BG (BT.601
+//! matrix, PAL primaries, gamma 2.8). Pairs that Vship would convert
+//! differently, and tags it cannot convert, are rejected rather than scored
+//! (`vship_color`).
 
 use crate::shutdown::TrackedChild;
 use serde_json::Value;
@@ -603,7 +607,7 @@ fn validate_vship_color(reference: &VideoInfo, distorted: &VideoInfo) -> Result<
     let distorted = vship_color(distorted).map_err(|e| format!("trial: {e}"))?;
     if reference != distorted {
         return Err(format!(
-            "Vship would interpret the reference and trial colors differently (reference {reference:?}, trial {distorted:?}). Encoders are not given the reference's color tags, so the processed scene must not carry tags that differ from what the trial encodes report"
+            "Vship would interpret the reference and trial colors differently (reference {reference:?}, trial {distorted:?}). The scene reference and the trial are given the same color tags, so the trial's encoder did not signal them as given."
         ));
     }
     Ok(())

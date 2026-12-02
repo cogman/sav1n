@@ -56,6 +56,18 @@ impl VideoHeader {
         }
     }
 
+    /// The range declared by the header's `XCOLORRANGE` extension, the range
+    /// the frames' samples are actually in.
+    pub fn color_range(&self) -> Option<&'static str> {
+        String::from_utf8_lossy(&self.as_bytes)
+            .split_ascii_whitespace()
+            .find_map(|param| match param {
+                "XCOLORRANGE=FULL" => Some("full"),
+                "XCOLORRANGE=LIMITED" => Some("limited"),
+                _ => None,
+            })
+    }
+
     pub async fn write(&self, writer: &mut (impl AsyncWriteExt + Unpin)) -> io::Result<()> {
         writer.write_all(self.as_bytes.as_slice()).await
     }
@@ -193,6 +205,26 @@ mod tests {
         assert_eq!("25:1", header.rate);
         assert_eq!("p", header.interlace.unwrap());
         assert_eq!(ColorSpaceType::C420p10, header.color_space_type.unwrap());
+    }
+
+    #[tokio::test]
+    async fn reads_color_range_extension() {
+        for (header, range) in [
+            (
+                &b"YUV4MPEG2 W2 H2 F1:1 C420 XCOLORRANGE=FULL\n"[..],
+                Some("full"),
+            ),
+            (
+                b"YUV4MPEG2 W2 H2 F1:1 XCOLORRANGE=LIMITED C420\n",
+                Some("limited"),
+            ),
+            (b"YUV4MPEG2 W2 H2 F1:1 C420 XYSCSS=420\n", None),
+        ] {
+            let header = VideoHeader::read(&mut Cursor::new(header.to_vec()))
+                .await
+                .unwrap();
+            assert_eq!(header.color_range(), range);
+        }
     }
 
     #[tokio::test]
