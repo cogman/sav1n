@@ -83,6 +83,13 @@ impl Encoder for Av1Encoder {
         {
             return Err("aomenc cannot use the source identity color matrix with subsampled VapourSynth output; convert the output and its color metadata consistently or use 4:4:4 output".into());
         }
+        if color.matrix.as_deref() == Some("gbr")
+            && color.primaries.as_deref() == Some("bt709")
+            && color.transfer.as_deref() == Some("iec61966-2-1")
+            && header.color_range() != Some("full")
+        {
+            return Err("AV1 signals BT.709/sRGB identity output as full range; convert the VapourSynth output to full range and declare it in the Y4M header".into());
+        }
         Ok(())
     }
 
@@ -122,6 +129,31 @@ mod tests {
         header.color_space_type = None;
         assert!(encoder.validate_input(&header, &color).is_err());
         color.matrix = Some("bt709".into());
+        assert!(encoder.validate_input(&header, &color).is_ok());
+    }
+
+    #[test]
+    fn srgb_identity_requires_explicit_full_range() {
+        let encoder = Av1Encoder {};
+        let mut header = VideoHeader::new();
+        header.color_space_type = Some(ColorSpaceType::C444);
+        let mut color = ColorTags {
+            primaries: Some("bt709".into()),
+            transfer: Some("iec61966-2-1".into()),
+            matrix: Some("gbr".into()),
+            ..ColorTags::default()
+        };
+        header.as_bytes = b"YUV4MPEG2 XCOLORRANGE=LIMITED\n".to_vec();
+        assert!(encoder
+            .validate_input(&header, &color)
+            .unwrap_err()
+            .contains("full range"));
+        header.as_bytes = b"YUV4MPEG2\n".to_vec();
+        assert!(encoder.validate_input(&header, &color).is_err());
+        header.as_bytes = b"YUV4MPEG2 XCOLORRANGE=FULL\n".to_vec();
+        assert!(encoder.validate_input(&header, &color).is_ok());
+        header.as_bytes = b"YUV4MPEG2 XCOLORRANGE=LIMITED\n".to_vec();
+        color.transfer = Some("bt709".into());
         assert!(encoder.validate_input(&header, &color).is_ok());
     }
 
