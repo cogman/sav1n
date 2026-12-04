@@ -39,7 +39,7 @@ RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
     xxhash && \
     apt-get install -y -t trixie-backports mesa-vulkan-drivers
 
-FROM rust:slim-trixie@sha256:f6c4a35d21dbb3c89d7a8d056c193e94fc09037f2b58dd858b09c39a47dd02d7 AS rustbuild
+FROM rust:slim-trixie@sha256:391b75c3f92c9be38199a8c5b93a4e05394f1b33e288aac99f327706f918a578 AS rustbuild
 WORKDIR /sav1n
 RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
     --mount=type=cache,target=/var/lib/apt,sharing=locked \
@@ -54,12 +54,12 @@ RUN rustup install nightly
 RUN rustup toolchain install nightly --component rust-src
 RUN --mount=type=cache,target=/usr/local/cargo/git/db \
     --mount=type=cache,target=/usr/local/cargo/registry/ \
-    cargo +nightly test -Zbuild-std --target x86_64-unknown-linux-gnu
+    cargo +nightly test --locked -Zbuild-std --target x86_64-unknown-linux-gnu
 
 ENV RUSTFLAGS "-C target-cpu=x86-64-v3"
 RUN --mount=type=cache,target=/usr/local/cargo/git/db \
     --mount=type=cache,target=/usr/local/cargo/registry/ \
-    cargo build --release
+    cargo build --release --locked
 
 FROM runtime AS build
 RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
@@ -106,7 +106,7 @@ RUN ./autogen.sh  && \
     make && \
     make install
 
-RUN git clone https://github.com/vapoursynth/vapoursynth.git --depth=1 -b R81 /vapoursynth/build
+RUN git clone https://github.com/vapoursynth/vapoursynth.git --depth=1 -b R82 /vapoursynth/build
 WORKDIR /vapoursynth/build
 RUN meson setup /vapoursynth/vs-build --prefix=/usr/local --buildtype=release \
     -Dpython.purelibdir=/usr/local/lib/python3.13/dist-packages \
@@ -124,7 +124,7 @@ RUN mkdir -p /usr/local/include/vapoursynth && \
     '' \
     'Name: vapoursynth' \
     'Description: A frameserver for the 21st century' \
-    'Version: 81' \
+    'Version: 82' \
     'Cflags: -I${includedir}' \
     > /usr/local/lib/pkgconfig/vapoursynth.pc && \
     printf '%s\n' \
@@ -348,7 +348,7 @@ RUN git -C libvpx pull 2> /dev/null || git clone --depth 1 https://chromium.goog
     make install
 
 FROM build AS x265
-RUN git clone --depth=1 -b 4.2 https://bitbucket.org/multicoreware/x265_git.git /x265
+RUN git clone --depth=1 -b 4.3 https://github.com/Multicorewareinc/x265.git /x265
 WORKDIR /x265/build/linux
 RUN cmake -G "Unix Makefiles" \
     -DCMAKE_BUILD_TYPE=Release \
@@ -385,7 +385,7 @@ COPY --from=x265 /usr/local/include /usr/local/include
 COPY --from=x265 /usr/local/lib /usr/local/lib
 
 WORKDIR /ffmpeg
-RUN git clone --branch 'release/8.1' https://github.com/FFmpeg/FFmpeg.git --depth 1 ffmpeg  && \
+RUN git clone --branch 'n9.1' https://github.com/FFmpeg/FFmpeg.git --depth 1 ffmpeg  && \
     cd ffmpeg && \
     ./configure \
     --disable-doc \
@@ -502,7 +502,35 @@ RUN ./configure --enable-shared && \
     make && \
     make install
 
-RUN git clone https://github.com/HomeOfAviSynthPlusEvolution/L-SMASH-Works.git --depth 1 /lsmash-plugin && mkdir -p /lsmash-plugin/build-vapoursynth /lsmash-plugin/build-avisynth
+RUN git init /lsmash-plugin && \
+    git -C /lsmash-plugin remote add origin https://github.com/HomeOfAviSynthPlusEvolution/L-SMASH-Works.git && \
+    git -C /lsmash-plugin fetch --depth 1 origin 7e63c8400a252f4dbbeea80cc3bfec895abf12cf && \
+    git -C /lsmash-plugin checkout FETCH_HEAD && \
+    mkdir -p /lsmash-plugin/build-vapoursynth /lsmash-plugin/build-avisynth
+# Upstream L-SMASH-Works targets its own FFmpeg 8 fork and declines patches for
+# vanilla FFmpeg 9, which removed AVCodec.pix_fmts and AVCodecParser.split.
+# An AVCConfigurationRecord (extradata[0] == 1) already implies its SPS has no
+# start code, so dropping the split test keeps the h264_mp4toannexb selection.
+RUN printf '%s\n' \
+    'import pathlib, re' \
+    'p = pathlib.Path("/lsmash-plugin/common/lwlibav_video.c")' \
+    'src = p.read_text()' \
+    'old = "    if (codec->pix_fmts)\n        codecpar->format = (int)avcodec_find_best_pix_fmt_of_list(codec->pix_fmts, pix_fmt, 1, NULL);"' \
+    'new = "    const enum AVPixelFormat* pix_fmts = NULL;\n    if (avcodec_get_supported_config(NULL, codec, AV_CODEC_CONFIG_PIX_FORMAT, 0, (const void**)&pix_fmts, NULL) >= 0 && pix_fmts)\n        codecpar->format = (int)avcodec_find_best_pix_fmt_of_list(pix_fmts, pix_fmt, 1, NULL);"' \
+    'assert old in src, "lwlibav_video.c pix_fmts block not found"' \
+    'p.write_text(src.replace(old, new, 1))' \
+    'p = pathlib.Path("/lsmash-plugin/common/lwindex.c")' \
+    'src = p.read_text()' \
+    'old = "                && helper->parser_ctx->parser && helper->parser_ctx->parser->split\n                && helper->parser_ctx->parser->split(helper->codec_ctx, codecpar->extradata + 8, codecpar->extradata_size - 8) <= 0) {"' \
+    'assert old in src, "lwindex.c H264 split condition not found"' \
+    'src = src.replace(old, "                && helper->parser_ctx->parser) {", 1)' \
+    'pat = r"if \(parser_ctx->parser->split\) \{.*?\} else if \(helper->bsf && ctx->codec_id == AV_CODEC_ID_AAC\)"' \
+    'match = re.search(pat, src, flags=re.S)' \
+    'assert match and len(match.group(0)) < 2000, "lwindex.c append_extradata split block out of bounds"' \
+    'src, n2 = re.subn(pat, "if (helper->bsf && ctx->codec_id == AV_CODEC_ID_AAC)", src, count=1, flags=re.S)' \
+    'assert n2 == 1, "lwindex.c append_extradata split block not found"' \
+    'p.write_text(src)' \
+    | python3 -
 WORKDIR /lsmash-plugin/build-vapoursynth
 RUN meson "../VapourSynth" && \
     ninja && \
@@ -551,8 +579,18 @@ ENV PATH="/sav1n:/usr/local/bin:${PATH}"
 ENV PYTHONPATH=/usr/local/lib/python3.13/dist-packages
 ENV VAPOURSYNTH_EXTRA_PLUGIN_PATH=/usr/local/lib/vapoursynth
 ENV XDG_CONFIG_HOME=/etc/xdg
-RUN x265 --version && \
-    ffmpeg -hide_banner -encoders | grep -q libx265
+RUN x265 --version 2>&1 | grep -q 'HEVC encoder version 4.3' && \
+    ffmpeg -version | grep -q '^ffmpeg version n9.1 ' && \
+    ffmpeg -v error -f lavfi -i 'color=s=64x64,format=yuv420p10le' \
+        -frames:v 1 -c:v libx265 -preset ultrafast -x265-params pools=none:log-level=error -f null - && \
+    ffmpeg -v error -f lavfi -i 'testsrc2=size=64x64:duration=0.4:rate=10' \
+        -pix_fmt yuv420p10le -strict -1 -f yuv4mpegpipe /tmp/x265-smoke.y4m && \
+    x265 --y4m --crf 28 --preset ultrafast --pools none --output-depth 10 \
+        --no-progress --log-level error --output /tmp/x265-smoke.hevc /tmp/x265-smoke.y4m && \
+    ffprobe -v error -select_streams v:0 \
+        -show_entries stream=codec_name,pix_fmt \
+        -of csv=p=0 /tmp/x265-smoke.hevc | grep -q '^hevc,yuv420p10le$' && \
+    rm /tmp/x265-smoke.y4m /tmp/x265-smoke.hevc
 # Metric computation needs a GPU at run time; at build time only verify that
 # each executable loads its own backend and FFMS2.
 RUN for executable in FFVship FFVship-cuda FFVship-hip; do \
@@ -567,7 +605,22 @@ RUN printf '%s\n' \
     'exec python3 -m vapoursynth "$@"' \
     > /usr/local/bin/vapoursynth && \
     chmod +x /usr/local/bin/vapoursynth && \
-    python3 -m vapoursynth config
+    python3 -m vapoursynth config && \
+    vspipe --version 2>&1 | grep -q 'Core R82' && \
+    python3 -c 'import vapoursynth as vs; assert hasattr(vs.core, "lsmas") and hasattr(vs.core, "ffms2")'
+RUN ffmpeg -v error -f lavfi -i 'testsrc2=size=64x64:duration=1:rate=10' \
+        -c:v libx265 -pix_fmt yuv420p10le -preset ultrafast \
+        -x265-params pools=none:log-level=error /tmp/source-smoke.mp4 && \
+    printf '%s\n' \
+        'import vapoursynth as vs' \
+        'lsmas = vs.core.lsmas.LWLibavSource("/tmp/source-smoke.mp4", cache=0)' \
+        'ffms2 = vs.core.ffms2.Source("/tmp/source-smoke.mp4", cache=False)' \
+        'assert lsmas.num_frames == ffms2.num_frames == 10, (lsmas.num_frames, ffms2.num_frames)' \
+        'assert (lsmas.width, lsmas.height) == (ffms2.width, ffms2.height) == (64, 64)' \
+        'assert bytes(lsmas.get_frame(9)[0]) == bytes(ffms2.get_frame(9)[0])' \
+        'assert bytes(lsmas.get_frame(0)[0]) == bytes(ffms2.get_frame(0)[0])' \
+        | python3 - && \
+    rm /tmp/source-smoke.mp4
 RUN mkdir -p /etc/OpenCL/vendors && \
     echo "libnvidia-opencl.so.1" > /etc/OpenCL/vendors/nvidia.icd
 ENV NVIDIA_VISIBLE_DEVICES=all
