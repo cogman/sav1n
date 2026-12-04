@@ -2,7 +2,7 @@
 
 FROM debian:trixie-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0 AS runtime
 
-ENV LD_LIBRARY_PATH="/usr/local/cuda/lib64:/opt/rocm/lib:/usr/local/lib:/usr/local/lib/x86_64-linux-gnu/:/usr/local/lib/vapoursynth:/usr/local/lib/python3.13/dist-packages/vapoursynth"
+ENV LD_LIBRARY_PATH="/opt/rocm/lib:/usr/local/lib:/usr/local/lib/x86_64-linux-gnu/:/usr/local/lib/vapoursynth:/usr/local/lib/python3.13/dist-packages/vapoursynth"
 
 # Trixie's Mesa predates recent GPUs (e.g. Intel Panther Lake, which it only
 # exposes behind INTEL_FORCE_PROBE), leaving Vship on llvmpipe. Install the
@@ -13,9 +13,6 @@ RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
     apt-get update && apt-get install -y ca-certificates gnupg wget && \
     echo "deb http://deb.debian.org/debian trixie-backports main" \
         > /etc/apt/sources.list.d/trixie-backports.list && \
-    wget -qO /tmp/cuda-keyring.deb \
-        https://developer.download.nvidia.com/compute/cuda/repos/debian13/x86_64/cuda-keyring_1.1-1_all.deb && \
-    dpkg -i /tmp/cuda-keyring.deb && \
     mkdir -p /etc/apt/keyrings && \
     wget -qO- https://repo.radeon.com/rocm/rocm.gpg.key | \
         gpg --dearmor > /etc/apt/keyrings/rocm.gpg && \
@@ -26,7 +23,6 @@ RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
     apt-get update && apt-get install -y \
     alien \
     clinfo \
-    cuda-cudart-13-5 \
     libass9 \
     libfftw3-bin \
     libgomp1 \
@@ -41,8 +37,7 @@ RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
     python3 \
     rocm-hip-runtime \
     xxhash && \
-    apt-get install -y -t trixie-backports mesa-vulkan-drivers && \
-    rm /tmp/cuda-keyring.deb
+    apt-get install -y -t trixie-backports mesa-vulkan-drivers
 
 FROM rust:slim-trixie@sha256:f6c4a35d21dbb3c89d7a8d056c193e94fc09037f2b58dd858b09c39a47dd02d7 AS rustbuild
 WORKDIR /sav1n
@@ -448,18 +443,37 @@ RUN make build BACKEND=Vulkan CXX=clang++ && \
     patchelf --force-rpath --set-rpath '$ORIGIN/../lib/vship/vulkan:/usr/local/lib' /out/usr/local/bin/FFVship && \
     cp -a /usr/local/lib/libffms2.so* /out/usr/local/lib/
 
-FROM vship-source AS vship-cuda
+# libvship for CUDA is built with CUDA 12, not 13: CUDA 13 needs an NVIDIA
+# driver >= 580 and fails with cudaErrorInsufficientDriver on older ones, such
+# as Debian 13's 550. Through CUDA minor-version compatibility, a CUDA 12.9
+# build runs on drivers >= 525.60.13, and -arch=all embeds native code for
+# every GPU from Maxwell to Blackwell, so older drivers need no PTX JIT.
+# NVIDIA publishes CUDA 12 only for Debian 12, whose glibc also predates the
+# 2.41 math declarations that conflict with CUDA 12.9's headers. cudart is
+# linked statically, so the library needs only the driver's libcuda.
+FROM debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e AS vship-cuda-lib
+ARG VSHIP_VERSION=5.1.2
 ENV PATH="/usr/local/cuda/bin:${PATH}"
 RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
     --mount=type=cache,target=/var/lib/apt,sharing=locked \
-    apt-get update && apt-get install -y cuda-minimal-build-13-5
+    apt-get update && apt-get install -y ca-certificates git wget && \
+    wget -qO /tmp/cuda-keyring.deb \
+        https://developer.download.nvidia.com/compute/cuda/repos/debian12/x86_64/cuda-keyring_1.1-1_all.deb && \
+    dpkg -i /tmp/cuda-keyring.deb && \
+    rm /tmp/cuda-keyring.deb && \
+    apt-get update && apt-get install -y cuda-minimal-build-12-9
+RUN git clone --depth=1 --branch "v${VSHIP_VERSION}" https://codeberg.org/Line-fr/Vship.git /vship
+WORKDIR /vship
 RUN make build BACKEND=Cuda ARCH=all CXXFLAGS= && \
-    make buildFFVSHIP BACKEND=Cuda CXX=g++ CXXFLAGS=-march=x86-64-v3 && \
+    ! readelf -d libvship.so | grep -q 'libcudart'
+
+FROM vship-source AS vship-cuda
+COPY --from=vship-cuda-lib /vship/libvship.so /vship/libvship.so
+RUN make buildFFVSHIP BACKEND=Cuda CXX=g++ CXXFLAGS=-march=x86-64-v3 && \
     mkdir -p /out/usr/local/bin /out/usr/local/lib/vship/cuda && \
     cp libvship.so /out/usr/local/lib/vship/cuda/ && \
     cp FFVship /out/usr/local/bin/FFVship-cuda && \
-    patchelf --set-rpath /usr/local/cuda/lib64 /out/usr/local/lib/vship/cuda/libvship.so && \
-    patchelf --force-rpath --set-rpath '$ORIGIN/../lib/vship/cuda:/usr/local/lib:/usr/local/cuda/lib64' /out/usr/local/bin/FFVship-cuda && \
+    patchelf --force-rpath --set-rpath '$ORIGIN/../lib/vship/cuda:/usr/local/lib' /out/usr/local/bin/FFVship-cuda && \
     cp -a /usr/local/lib/libffms2.so* /out/usr/local/lib/
 
 FROM vship-source AS vship-hip

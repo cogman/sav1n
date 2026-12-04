@@ -1,4 +1,5 @@
 use crate::color_tags::ColorTags;
+use crate::video_header::VideoHeader;
 use tokio::process::Command;
 
 pub trait Encoder {
@@ -6,6 +7,9 @@ pub trait Encoder {
     fn second_pass(&self, options: EncoderOptions) -> Command;
     fn container_format(&self) -> &'static str;
     fn max_cq(&self) -> u32;
+    fn validate_input(&self, _header: &VideoHeader, _color: &ColorTags) -> Result<(), String> {
+        Ok(())
+    }
     /// The subset of `color` the encoder writes into its bitstream.
     fn signalled_color(&self, color: &ColorTags) -> ColorTags;
 }

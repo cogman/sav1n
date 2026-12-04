@@ -48,7 +48,7 @@ CVVDP, Butteraugli, and SSIMULACRA2 require an explicit target and use Vship. Se
 | `cuda` | NVIDIA | `FFVship-cuda` |
 | `hip` | AMD | `FFVship-hip` |
 
-The Docker image includes all three backends—built for all CUDA 13.5 architectures (compute capability 7.5 / Turing and newer) and all AMD architectures targeted by Vship 5.1.2—as well as the CUDA and ROCm runtimes and Mesa Vulkan drivers. CUDA requires a CUDA 13.x-compatible NVIDIA driver; older NVIDIA GPUs or drivers can use the default Vulkan backend. GPU hardware is not needed to build the image.
+The Docker image includes all three backends—CUDA built with CUDA 12.9 for every NVIDIA architecture from Maxwell (compute capability 5.0) through Blackwell, and HIP for all AMD architectures targeted by Vship 5.1.2—as well as the ROCm runtime and Mesa Vulkan drivers. The CUDA runtime is linked into Vship, so CUDA needs an NVIDIA driver of version 525.60.13 or newer that also supports the GPU; newer GPUs may require newer drivers. Older NVIDIA drivers can use the default Vulkan backend. GPU hardware is not needed to build the image.
 
 For NVIDIA CUDA or Vulkan, install the NVIDIA Container Toolkit and use `--gpus all`. The image requests both the `compute` capability for CUDA and the `graphics` capability that injects NVIDIA's Vulkan ICD:
 
@@ -93,7 +93,7 @@ docker run --rm --device /dev/dri --device /dev/kfd \
   --entrypoint FFVship-hip cogman/sav1n:latest --list-gpu
 ```
 
-Select a device with `--metric-gpu`; indices are specific to the selected backend. Mesa's llvmpipe software device, if available, appears in the Vulkan list and runs on the CPU, but slowly.
+Select a device with `--metric-gpu`; indices are specific to the selected backend. Mesa's llvmpipe software device, if available, appears in the Vulkan list and runs on the CPU, but slowly. Before encoding, Sav1n runs the selected executable's `--list-gpu` and stops if it fails or lists no GPU at the `--metric-gpu` index. This catches enumeration failures at startup, but does not guarantee that the selected GPU can run the metric.
 
 Examples using a locally installed Sav1n:
 

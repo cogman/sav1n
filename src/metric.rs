@@ -100,6 +100,20 @@ impl VshipBackend {
             Self::Hip => "HIP",
         }
     }
+
+    fn device_hint(self) -> &'static str {
+        match self {
+            Self::Vulkan => {
+                "check that a Vulkan driver for the GPU is installed and visible (in Docker: --gpus all for NVIDIA, --device /dev/dri for AMD and Intel)"
+            }
+            Self::Cuda => {
+                "check that an NVIDIA GPU is visible (in Docker: --gpus all) and that its driver supports the GPU and is compatible with Vship; otherwise use --metric-backend vulkan"
+            }
+            Self::Hip => {
+                "check that an AMD GPU is visible and that the user can open /dev/kfd and /dev/dri (in Docker: --device /dev/kfd --device /dev/dri)"
+            }
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -143,6 +157,36 @@ impl MetricConfig {
         }
         if self.kind == MetricKind::Cvvdp && self.display.is_empty() {
             return Err("CVVDP requires a display model (default: standard_fhd)".into());
+        }
+        Ok(())
+    }
+
+    pub async fn check_device(&self) -> Result<(), String> {
+        if self.kind.vship_metric().is_none() {
+            return Ok(());
+        }
+        let executable = self.backend.executable();
+        let mut command = Command::new(executable);
+        captured(&mut command).arg("--list-gpu");
+        let output = run(
+            command,
+            &format!(
+                "{executable} --list-gpu (install the {} build of Vship)",
+                self.backend.name()
+            ),
+        )
+        .await
+        .map_err(|e| format!("{e}; {}", self.backend.device_hint()))?;
+        let gpus = String::from_utf8_lossy(&output.stdout)
+            .lines()
+            .filter(|line| line.starts_with("GPU "))
+            .count();
+        if self.gpu as usize >= gpus {
+            return Err(format!(
+                "--metric-gpu {} is out of range: {executable} --list-gpu found {gpus} GPU(s); {}",
+                self.gpu,
+                self.backend.device_hint()
+            ));
         }
         Ok(())
     }
@@ -1314,6 +1358,85 @@ printf '[%s]' "${out%, }" > "$json"
             };
             assert_eq!(result.unwrap(), expected, "{scenario}");
         }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn device_check_lists_the_selected_backend_gpus() {
+        use std::os::unix::fs::PermissionsExt;
+
+        struct Cleanup(std::path::PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+
+        let bin = std::env::temp_dir().join(format!("sav1n-device-check-{}", std::process::id()));
+        std::fs::create_dir(&bin).unwrap();
+        let _cleanup = Cleanup(bin.clone());
+        let mock = r#"#!/bin/sh
+[ "$*" = --list-gpu ] || { printf 'unexpected arguments %s' "$*" >&2; exit 2; }
+case "$MOCK_SCENARIO" in
+  # What FFVship-cuda reports when the driver predates its CUDA runtime.
+  no_driver) printf 'VshipException\nDeviceCountError: Vship was unable to verify the number of GPU\n' >&2; exit 1 ;;
+  two) printf 'GPU 0: First\nGPU 1: Second\n' ;;
+esac
+"#;
+        // FFVship-hip is deliberately not installed.
+        for name in ["FFVship", "FFVship-cuda"] {
+            let path = bin.join(name);
+            std::fs::write(&path, mock).unwrap();
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let check = |kind: MetricKind, backend: VshipBackend, gpu: u32, scenario: &str| {
+            let mut c = config(kind);
+            c.backend = backend;
+            c.gpu = gpu;
+            TEST_METRIC_ENV.scope((bin.clone(), scenario.into()), async move {
+                c.check_device().await
+            })
+        };
+
+        // VMAF does not use Vship, so no executable is needed.
+        check(MetricKind::Vmaf, VshipBackend::Hip, 7, "none")
+            .await
+            .unwrap();
+        check(MetricKind::Cvvdp, VshipBackend::Cuda, 1, "two")
+            .await
+            .unwrap();
+        check(MetricKind::Ssimulacra2, VshipBackend::Vulkan, 0, "two")
+            .await
+            .unwrap();
+
+        let error = check(MetricKind::Cvvdp, VshipBackend::Cuda, 2, "two")
+            .await
+            .unwrap_err();
+        assert!(
+            error.contains("--metric-gpu 2 is out of range") && error.contains("found 2 GPU(s)"),
+            "{error}"
+        );
+        let error = check(MetricKind::Butteraugli, VshipBackend::Vulkan, 0, "empty")
+            .await
+            .unwrap_err();
+        assert!(error.contains("found 0 GPU(s)"), "{error}");
+        let error = check(MetricKind::Cvvdp, VshipBackend::Cuda, 0, "no_driver")
+            .await
+            .unwrap_err();
+        assert!(
+            error.contains("FFVship-cuda --list-gpu")
+                && error.contains("DeviceCountError")
+                && error.contains("--gpus all")
+                && error.contains("driver supports the GPU and is compatible with Vship"),
+            "{error}"
+        );
+        let error = check(MetricKind::Ssimulacra2, VshipBackend::Hip, 0, "two")
+            .await
+            .unwrap_err();
+        assert!(
+            error.contains("start FFVship-hip --list-gpu") && error.contains("/dev/kfd"),
+            "{error}"
+        );
     }
 
     fn smoke_dir(name: &str) -> std::path::PathBuf {

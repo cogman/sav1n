@@ -1,5 +1,6 @@
 use crate::color_tags::ColorTags;
 use crate::encoder::{Encoder, EncoderOptions};
+use crate::video_header::VideoHeader;
 use tokio::process::Command;
 
 pub struct Vp9Encoder {}
@@ -63,6 +64,13 @@ impl Encoder for Vp9Encoder {
         60
     }
 
+    fn validate_input(&self, header: &VideoHeader, _color: &ColorTags) -> Result<(), String> {
+        if header.color_range() == Some("full") {
+            return Err("vpxenc cannot signal full-range output; convert the VapourSynth output to limited range or select another encoder".into());
+        }
+        Ok(())
+    }
+
     fn signalled_color(&self, color: &ColorTags) -> ColorTags {
         color.signalled_by_vpxenc()
     }
@@ -79,6 +87,25 @@ mod tests {
             .get_args()
             .map(|arg| arg.to_string_lossy().into_owned())
             .collect()
+    }
+
+    #[test]
+    fn rejects_full_range_input() {
+        let encoder = Vp9Encoder {};
+        let mut header = VideoHeader::new();
+        header.as_bytes = b"YUV4MPEG2 XCOLORRANGE=FULL\n".to_vec();
+        assert!(encoder
+            .validate_input(&header, &ColorTags::default())
+            .unwrap_err()
+            .contains("full-range"));
+        header.as_bytes = b"YUV4MPEG2 XCOLORRANGE=LIMITED\n".to_vec();
+        assert!(encoder
+            .validate_input(&header, &ColorTags::default())
+            .is_ok());
+        header.as_bytes = b"YUV4MPEG2\n".to_vec();
+        assert!(encoder
+            .validate_input(&header, &ColorTags::default())
+            .is_ok());
     }
 
     #[test]

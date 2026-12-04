@@ -1,5 +1,6 @@
 use crate::color_tags::ColorTags;
 use crate::encoder::{Encoder, EncoderOptions};
+use crate::video_header::{ColorSpaceType, VideoHeader};
 use tokio::process::Command;
 
 /// Filter keyframes without hiding them behind overlay frames. Aomenc marks
@@ -76,6 +77,15 @@ impl Encoder for Av1Encoder {
         60
     }
 
+    fn validate_input(&self, header: &VideoHeader, color: &ColorTags) -> Result<(), String> {
+        if color.matrix.as_deref() == Some("gbr")
+            && header.color_space_type != Some(ColorSpaceType::C444)
+        {
+            return Err("aomenc cannot use the source identity color matrix with subsampled VapourSynth output; convert the output and its color metadata consistently or use 4:4:4 output".into());
+        }
+        Ok(())
+    }
+
     fn signalled_color(&self, color: &ColorTags) -> ColorTags {
         color.signalled_by_aomenc()
     }
@@ -92,6 +102,27 @@ mod tests {
             .get_args()
             .map(|arg| arg.to_string_lossy().into_owned())
             .collect()
+    }
+
+    #[test]
+    fn identity_matrix_requires_444_input() {
+        let encoder = Av1Encoder {};
+        let mut header = VideoHeader::new();
+        let mut color = ColorTags {
+            matrix: Some("gbr".into()),
+            ..ColorTags::default()
+        };
+        header.color_space_type = Some(ColorSpaceType::C420p10);
+        assert!(encoder
+            .validate_input(&header, &color)
+            .unwrap_err()
+            .contains("identity"));
+        header.color_space_type = Some(ColorSpaceType::C444);
+        assert!(encoder.validate_input(&header, &color).is_ok());
+        header.color_space_type = None;
+        assert!(encoder.validate_input(&header, &color).is_err());
+        color.matrix = Some("bt709".into());
+        assert!(encoder.validate_input(&header, &color).is_ok());
     }
 
     #[test]

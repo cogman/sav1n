@@ -71,6 +71,9 @@ async fn encode_files() -> Result<(), JoinError> {
     let trial_cpu_used = *options.get_one::<u32>("trial_cpu_used").unwrap();
     let vpy: String = options.get_one::<String>("vpy").unwrap().clone();
     let metric = Arc::new(metric_options(&options));
+    if let Err(error) = metric.check_device().await {
+        panic!("{} GPU check failed: {error}", metric.kind.name());
+    }
     let encoder_str: String = options.get_one::<String>("codec").unwrap().clone();
     let encoder: Arc<dyn Encoder + Send + Sync> = match encoder_str.as_str() {
         "vpx" => Arc::new(Vp9Encoder {}),
@@ -239,6 +242,9 @@ async fn compress_file(
     };
 
     color_tags.range = header.color_range().map(str::to_string);
+    if let Err(error) = encoder.validate_input(&header, &color_tags) {
+        panic!("invalid encoder input for {i}: {error}");
+    }
     let color_tags = encoder.signalled_color(&color_tags);
     let buffer = Arc::new(FrameBuffer::new(129, header.clone()));
 
